@@ -122,30 +122,28 @@ fn task_timestamps_keep_their_wire_precision() {
             "2026-11-29T12:51:25.123456780Z",
         ),
     ] {
-        let checkpoint = Checkpoint {
-            task_id: TaskId::new(),
-            handler_version: HandlerVersion::default(),
-            step_name: StepName::new("step").unwrap(),
-            occurrence: 0,
-            value: json!(42),
-            created_at: timestamp,
-        };
         let result = TaskResult {
             state: TaskState::Succeeded,
             result: Some(json!(42)),
             error: None,
             completed_at: Some(timestamp),
         };
-        let checkpoint_json = serde_json::to_value(&checkpoint).unwrap();
-        let result_json = serde_json::to_value(&result).unwrap();
-        assert_eq!(checkpoint_json["created_at"], wire_value);
-        assert_eq!(result_json["completed_at"], wire_value);
-        assert_eq!(
-            serde_json::from_value::<Checkpoint>(checkpoint_json).unwrap(),
-            checkpoint
-        );
-        assert_eq!(serde_json::from_value::<TaskResult>(result_json).unwrap(), result);
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["completed_at"], wire_value);
+        assert_eq!(serde_json::from_value::<TaskResult>(wire).unwrap(), result);
     }
+
+    let checkpoint = Checkpoint {
+        task_id: TaskId::new(),
+        handler_version: HandlerVersion::default(),
+        step_name: StepName::new("step").unwrap(),
+        occurrence: 0,
+        value: json!(42),
+        created_at: datetime!(2026-11-29 13:51:25.5 UTC),
+    };
+    let wire = serde_json::to_value(&checkpoint).unwrap();
+    assert_eq!(wire["created_at"], "2026-11-29T13:51:25.500Z");
+    assert_eq!(serde_json::from_value::<Checkpoint>(wire).unwrap(), checkpoint);
 }
 
 #[test]

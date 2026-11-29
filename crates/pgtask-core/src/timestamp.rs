@@ -1,3 +1,8 @@
+//! Serde for task timestamps as RFC 3339 UTC strings.
+//!
+//! Fractional seconds keep Chrono's widths; Python 3.10 requires three or six digits for
+//! the millisecond and microsecond timestamps returned by PostgreSQL.
+
 use serde::{Serialize, Serializer, ser::Error};
 use time::{OffsetDateTime, UtcOffset, macros::format_description};
 
@@ -10,9 +15,7 @@ pub(crate) fn serialize<S: Serializer>(value: &OffsetDateTime, serializer: S) ->
 fn format(value: OffsetDateTime) -> Result<String, time::error::Format> {
     let value = value.to_offset(UtcOffset::UTC);
     let nanos = value.nanosecond();
-    // Keep Chrono's fractional widths; Python 3.10 requires three or six digits for
-    // the millisecond and microsecond timestamps returned by PostgreSQL.
-    let format = if nanos == 0 {
+    let description = if nanos == 0 {
         format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z")
     } else if nanos.is_multiple_of(1_000_000) {
         format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z")
@@ -21,7 +24,7 @@ fn format(value: OffsetDateTime) -> Result<String, time::error::Format> {
     } else {
         format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z")
     };
-    value.format(format)
+    value.format(description)
 }
 
 pub(crate) mod option {

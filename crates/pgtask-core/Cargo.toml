@@ -10,11 +10,11 @@ version.workspace = true
 [dependencies]
 croner.workspace = true
 jiff.workspace = true
-time.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+time.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

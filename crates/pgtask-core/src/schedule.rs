@@ -215,32 +215,13 @@ fn interval_milliseconds(every: Duration) -> Result<i64, ScheduleError> {
     i64::try_from(every.as_millis()).map_err(|_| ScheduleError::IntervalOutOfRange)
 }
 
-fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
-    let mut fields: [&str; 6] = expression
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| ScheduleError::InvalidCronFieldCount)?;
-    // The old parser could consume a space inside a list or step, then use the
-    // appended wildcard for the missing weekday (its year field was optional).
-    let joined;
-    if let Some(index) = fields.windows(2).position(|pair| {
-        (pair[0].ends_with(',') && pair[1].starts_with(|ch: char| ch.is_ascii_alphanumeric()))
-            || (pair[0].ends_with(|ch: char| ch.is_ascii_alphanumeric()) && pair[1].starts_with('/'))
-    }) {
-        joined = format!("{}{}", fields[index], fields[index + 1]);
-        fields[index] = &joined;
-        fields[index + 1..].rotate_left(1);
-        fields[5] = "*";
-    }
-    let [second, minute, hour, day, month, weekday] = fields;
-    let invalid = || ScheduleError::InvalidCron(expression.to_owned());
-    let second = normalize_cron_field(second, 0, 59, &[]).ok_or_else(invalid)?;
-    let minute = normalize_cron_field(minute, 0, 59, &[]).ok_or_else(invalid)?;
-    let hour = normalize_cron_field(hour, 0, 23, &[]).ok_or_else(invalid)?;
-    let day = normalize_cron_field(&day.replace('?', "*"), 1, 31, &[]).ok_or_else(invalid)?;
-    let month = normalize_cron_field(
-        month,
+/// The range and names of each of the six cron fields, seconds first.
+const CRON_FIELDS: [(u16, u16, &[&str]); 6] = [
+    (0, 59, &[]),
+    (0, 59, &[]),
+    (0, 23, &[]),
+    (1, 31, &[]),
+    (
         1,
         12,
         &[
@@ -257,10 +238,8 @@ fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
             "november",
             "december",
         ],
-    )
-    .ok_or_else(invalid)?;
-    let weekday = normalize_cron_field(
-        &weekday.replace('?', "*"),
+    ),
+    (
         1,
         7,
         &[
@@ -272,8 +251,35 @@ fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
             "friday",
             "saturday",
         ],
-    )
-    .ok_or_else(invalid)?;
+    ),
+];
+const CRON_DAY: usize = 3;
+const CRON_WEEKDAY: usize = 5;
+
+fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
+    let invalid = || ScheduleError::InvalidCron(expression.to_owned());
+    let mut fields: [&str; 6] = expression
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| ScheduleError::InvalidCronFieldCount)?;
+    let joined;
+    if let Some(index) = split_cron_field(&fields) {
+        joined = format!("{}{}", fields[index], fields[index + 1]);
+        fields[index] = &joined;
+        fields[index + 1..].rotate_left(1);
+        fields[CRON_WEEKDAY] = "*";
+    }
+    let mut normalized = Vec::with_capacity(fields.len());
+    for (index, (field, (min, max, names))) in fields.into_iter().zip(CRON_FIELDS).enumerate() {
+        // Only the two day fields accept `?`.
+        let field = if matches!(index, CRON_DAY | CRON_WEEKDAY) {
+            field.replace('?', "*")
+        } else {
+            field.to_owned()
+        };
+        normalized.push(normalize_cron_field(&field, min, max, names).ok_or_else(invalid)?);
+    }
     // Keep the original UTC dialect: Sunday is 1, both day fields must match,
     // and the implicit year field spans 1970 through 2100.
     CronParser::builder()
@@ -282,8 +288,21 @@ fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
         .alternative_weekdays(true)
         .dom_and_dow(true)
         .build()
-        .parse(&format!("{second} {minute} {hour} {day} {month} {weekday} 1970-2100"))
-        .map_err(|error| ScheduleError::InvalidCron(error.to_string()))
+        .parse(&format!("{} 1970-2100", normalized.join(" ")))
+        .map_err(|_| invalid())
+}
+
+/// Finds a field the old parser read across a space, such as `1, 2` or `1 /2`.
+///
+/// It allowed whitespace around numbers and names, then used its appended year
+/// wildcard as the weekday, so the caller does the same.
+fn split_cron_field(fields: &[&str; 6]) -> Option<usize> {
+    let operator = |ch: char| matches!(ch, ',' | '-' | '/');
+    let word = |ch: char| ch.is_ascii_alphanumeric();
+    fields.windows(2).position(|pair| {
+        (pair[0].ends_with(word) && pair[1].starts_with(operator))
+            || (pair[0].ends_with(operator) && pair[1].starts_with(word))
+    })
 }
 
 fn normalize_cron_field(field: &str, min: u16, max: u16, names: &[&str]) -> Option<String> {
