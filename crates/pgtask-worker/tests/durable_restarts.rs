@@ -7,13 +7,13 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, QueueName, RetryPolicy, SignalName, StepName, TaskId, TaskName, TaskState,
 };
 use pgtask_postgres::Store;
 use pgtask_worker::{HandlerRegistry, Worker, WorkerConfig, WorkerError};
 use serde_json::json;
+use time::OffsetDateTime;
 use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -192,7 +192,7 @@ async fn workflow_resumes_after_worker_death_at_every_durable_primitive() {
         CancellationToken::new(),
     );
     wait_for_task(&store, parent_id, |task| {
-        task.state == TaskState::Pending && task.attempt == 2 && task.run_at > Utc::now()
+        task.state == TaskState::Pending && task.attempt == 2 && task.run_at > OffsetDateTime::now_utc()
     })
     .await;
     abort_worker(second).await;

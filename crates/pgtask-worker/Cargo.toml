@@ -9,7 +9,7 @@ version.workspace = true
 
 [dependencies]
 axum.workspace = true
-chrono.workspace = true
+time.workspace = true
 futures.workspace = true
 pgtask-core = { path = "../pgtask-core", version = "0.1.0" }
 pgtask-otel = { path = "../pgtask-otel", version = "0.1.0" }

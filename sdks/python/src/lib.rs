@@ -25,6 +25,7 @@ use pyo3::{
 use pythonize::{depythonize, pythonize};
 use serde::Deserialize;
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
 pub use pgtask::core::{STORAGE_PROTOCOL_MAX_VERSION, STORAGE_PROTOCOL_MIN_VERSION, STORAGE_PROTOCOL_VERSION};
@@ -321,7 +322,7 @@ impl PythonTaskContext {
     ) -> PyResult<Bound<'py, PyAny>> {
         let context = self.inner.clone();
         let step_name = StepName::new(name).map_err(value_error)?;
-        let wake_at = wake_at.parse().map_err(value_error)?;
+        let wake_at = OffsetDateTime::parse(wake_at, &Rfc3339).map_err(value_error)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             context
                 .sleep_until(&step_name, occurrence, wake_at)

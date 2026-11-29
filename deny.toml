@@ -1,8 +1,5 @@
 [advisories]
 unmaintained = "workspace"
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no replacement release; moving to jiff or time is separate work" },
-]
 
 [licenses]
 allow = [

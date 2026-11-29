@@ -5,7 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use chrono::{Duration as ChronoDuration, Utc};
 use pgtask_core::{
     EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal, QueueConfig, QueueName, RetryPolicy,
     STORAGE_PROTOCOL_RANGE, STORAGE_PROTOCOL_VERSION, StepName, TaskName, TaskState, WorkerId,
@@ -16,6 +15,7 @@ use sqlx::{
     Acquire, PgConnection,
     postgres::{PgListener, PgPoolOptions},
 };
+use time::{Duration as TimeDelta, OffsetDateTime};
 use tokio::sync::Barrier;
 use uuid::Uuid;
 
@@ -323,7 +323,7 @@ async fn queue_demand_separates_capable_and_unroutable_ready_tasks() {
     }
     let mut delayed = EnqueueRequest::new(supported, json!({}));
     delayed.queue_name = queue_name.clone();
-    delayed.run_at = Some(Utc::now() + ChronoDuration::hours(1));
+    delayed.run_at = Some(OffsetDateTime::now_utc() + TimeDelta::hours(1));
     requests.push(delayed);
     store.enqueue_many(&requests).await.unwrap();
     let worker_id = WorkerId::new();
@@ -894,7 +894,7 @@ async fn enqueue_deduplicate_and_claim_supported_due_tasks() {
 
     let mut delayed = EnqueueRequest::new(task_name.clone(), json!({"message": "later"}));
     delayed.queue_name = queue_name.clone();
-    delayed.run_at = Some(Utc::now() + ChronoDuration::hours(1));
+    delayed.run_at = Some(OffsetDateTime::now_utc() + TimeDelta::hours(1));
     store.enqueue(&delayed).await.unwrap();
 
     let claimed = store
@@ -1079,14 +1079,14 @@ async fn claim_orders_due_tasks_by_priority_then_run_time() {
 
     let queue_name = QueueName::new(format!("priority-{}", Uuid::new_v4())).unwrap();
     let task_name = TaskName::new("priority-task").unwrap();
-    let now = Utc::now() - ChronoDuration::minutes(1);
+    let now = OffsetDateTime::now_utc() - TimeDelta::minutes(1);
     let requests: Vec<_> = [("low", -1, 0), ("new-high", 10, 20), ("old-high", 10, 10)]
         .into_iter()
         .map(|(name, priority, seconds)| {
             let mut request = EnqueueRequest::new(task_name.clone(), json!({"name": name}));
             request.queue_name = queue_name.clone();
             request.priority = priority;
-            request.run_at = Some(now + ChronoDuration::seconds(seconds));
+            request.run_at = Some(now + TimeDelta::seconds(seconds));
             request
         })
         .collect();
@@ -1125,14 +1125,14 @@ async fn starvation_timeout_rescues_the_oldest_due_task() {
     let mut queue = QueueConfig::new(queue_name.clone());
     queue.starvation_timeout = Duration::ZERO;
     store.put_queue(&queue).await.unwrap();
-    let now = Utc::now() - ChronoDuration::minutes(1);
+    let now = OffsetDateTime::now_utc() - TimeDelta::minutes(1);
     let requests: Vec<_> = [("old-low", -10, 0), ("new-high", 10, 30)]
         .into_iter()
         .map(|(name, priority, seconds)| {
             let mut request = EnqueueRequest::new(task_name.clone(), json!({"name": name}));
             request.queue_name = queue_name.clone();
             request.priority = priority;
-            request.run_at = Some(now + ChronoDuration::seconds(seconds));
+            request.run_at = Some(now + TimeDelta::seconds(seconds));
             request
         })
         .collect();

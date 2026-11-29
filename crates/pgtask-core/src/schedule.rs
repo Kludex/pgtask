@@ -1,8 +1,12 @@
-use std::{num::NonZeroU16, str::FromStr, time::Duration};
+use std::{num::NonZeroU16, time::Duration};
 
-use chrono::{DateTime, TimeDelta, Utc};
-use cron::Schedule as CronSchedule;
+use croner::{
+    Cron,
+    parser::{CronParser, Seconds, Year},
+};
+use jiff::{Timestamp, tz::TimeZone};
 use thiserror::Error;
+use time::{Duration as TimeDelta, OffsetDateTime};
 
 use crate::{EnqueueRequest, ScheduleId, ScheduleName};
 
@@ -15,7 +19,6 @@ pub enum ScheduleDefinition {
 impl ScheduleDefinition {
     pub fn interval(every: Duration) -> Result<Self, ScheduleError> {
         interval_milliseconds(every)?;
-        TimeDelta::from_std(every).map_err(|_| ScheduleError::IntervalOutOfRange)?;
         Ok(Self::Interval { every })
     }
 
@@ -25,15 +28,12 @@ impl ScheduleDefinition {
         Ok(Self::Cron { expression })
     }
 
-    pub fn next_after(&self, after: DateTime<Utc>) -> Result<DateTime<Utc>, ScheduleError> {
+    pub fn next_after(&self, after: OffsetDateTime) -> Result<OffsetDateTime, ScheduleError> {
         match self {
             Self::Interval { every } => after
-                .checked_add_signed(TimeDelta::from_std(*every).map_err(|_| ScheduleError::IntervalOutOfRange)?)
+                .checked_add(TimeDelta::try_from(*every).map_err(|_| ScheduleError::IntervalOutOfRange)?)
                 .ok_or(ScheduleError::DateOutOfRange),
-            Self::Cron { expression } => parse_cron(expression)?
-                .after(&after)
-                .next()
-                .ok_or(ScheduleError::NoFutureOccurrence),
+            Self::Cron { expression } => next_cron(&parse_cron(expression)?, after),
         }
     }
 
@@ -42,12 +42,12 @@ impl ScheduleDefinition {
     /// An interval is arithmetic. A cron expression has to be walked, so the walk is capped: a
     /// schedule that missed more than `DUE_COUNT_LIMIT` occurrences reports the cap rather than
     /// spending unbounded time inside the materialization transaction.
-    fn due_count(&self, first_due: DateTime<Utc>, now: DateTime<Utc>) -> Result<u64, ScheduleError> {
+    fn due_count(&self, first_due: OffsetDateTime, now: OffsetDateTime) -> Result<u64, ScheduleError> {
         match self {
             Self::Interval { every } => {
                 let every_milliseconds = interval_milliseconds(*every)?;
-                let elapsed_milliseconds = (now - first_due).num_milliseconds().max(0);
-                Ok(u64::try_from(elapsed_milliseconds / every_milliseconds).unwrap_or(0) + 1)
+                let elapsed_milliseconds = (now - first_due).whole_milliseconds().max(0);
+                Ok(u64::try_from(elapsed_milliseconds / i128::from(every_milliseconds)).unwrap_or(0) + 1)
             }
             Self::Cron { .. } => {
                 let mut count = 0_u64;
@@ -61,47 +61,47 @@ impl ScheduleDefinition {
         }
     }
 
-    fn latest_due(&self, first_due: DateTime<Utc>, now: DateTime<Utc>) -> Result<DateTime<Utc>, ScheduleError> {
+    fn latest_due(&self, first_due: OffsetDateTime, now: OffsetDateTime) -> Result<OffsetDateTime, ScheduleError> {
         match self {
             Self::Interval { every } => {
                 let every_milliseconds = interval_milliseconds(*every)?;
-                let elapsed_milliseconds = (now - first_due).num_milliseconds();
+                let elapsed_milliseconds =
+                    i64::try_from((now - first_due).whole_milliseconds()).map_err(|_| ScheduleError::DateOutOfRange)?;
                 let intervals = elapsed_milliseconds / every_milliseconds;
                 first_due
-                    .checked_add_signed(TimeDelta::milliseconds(intervals * every_milliseconds))
+                    .checked_add(TimeDelta::milliseconds(intervals * every_milliseconds))
                     .ok_or(ScheduleError::DateOutOfRange)
             }
             Self::Cron { expression } => {
                 let schedule = parse_cron(expression)?;
-                let mut low = first_due.timestamp().saturating_sub(1);
-                let mut high = now.timestamp().saturating_add(1);
+                let mut low = first_due.unix_timestamp().saturating_sub(1);
+                let mut high = now.unix_timestamp().saturating_add(1);
                 while low + 1 < high {
                     let middle = low + (high - low) / 2;
-                    let middle = DateTime::from_timestamp(middle, 0).ok_or(ScheduleError::DateOutOfRange)?;
-                    let next = schedule
-                        .after(&middle)
-                        .next()
-                        .ok_or(ScheduleError::NoFutureOccurrence)?;
+                    let middle =
+                        OffsetDateTime::from_unix_timestamp(middle).map_err(|_| ScheduleError::DateOutOfRange)?;
+                    let next = next_cron(&schedule, middle)?;
                     if next <= now {
-                        low = middle.timestamp();
+                        low = middle.unix_timestamp();
                     } else {
-                        high = middle.timestamp();
+                        high = middle.unix_timestamp();
                     }
                 }
-                let low = DateTime::from_timestamp(low, 0).ok_or(ScheduleError::DateOutOfRange)?;
-                schedule
-                    .after(&low)
-                    .next()
-                    .filter(|occurrence| *occurrence <= now)
-                    .ok_or(ScheduleError::NoFutureOccurrence)
+                let low = OffsetDateTime::from_unix_timestamp(low).map_err(|_| ScheduleError::DateOutOfRange)?;
+                let next = next_cron(&schedule, low)?;
+                if next <= now {
+                    Ok(next)
+                } else {
+                    Err(ScheduleError::NoFutureOccurrence)
+                }
             }
         }
     }
 
     pub fn materialize(
         &self,
-        next_run_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        next_run_at: OffsetDateTime,
+        now: OffsetDateTime,
         policy: MisfirePolicy,
     ) -> Result<Materialization, ScheduleError> {
         if next_run_at > now {
@@ -151,7 +151,7 @@ pub struct ScheduleConfig {
     pub definition: ScheduleDefinition,
     pub misfire_policy: MisfirePolicy,
     pub task: EnqueueRequest,
-    pub start_at: Option<DateTime<Utc>>,
+    pub start_at: Option<OffsetDateTime>,
 }
 
 impl ScheduleConfig {
@@ -170,10 +170,10 @@ impl ScheduleConfig {
 #[derive(Clone, Debug)]
 pub struct Schedule {
     pub config: ScheduleConfig,
-    pub next_run_at: DateTime<Utc>,
-    pub paused_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub next_run_at: OffsetDateTime,
+    pub paused_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 /// Upper bound on the cron occurrences counted when reporting a missed window.
@@ -181,8 +181,8 @@ const DUE_COUNT_LIMIT: u64 = 10_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Materialization {
-    pub occurrences: Vec<DateTime<Utc>>,
-    pub next_run_at: DateTime<Utc>,
+    pub occurrences: Vec<OffsetDateTime>,
+    pub next_run_at: OffsetDateTime,
     /// Due occurrences the misfire policy discarded, so a silent gap stays observable.
     pub skipped: u64,
 }
@@ -215,11 +215,122 @@ fn interval_milliseconds(every: Duration) -> Result<i64, ScheduleError> {
     i64::try_from(every.as_millis()).map_err(|_| ScheduleError::IntervalOutOfRange)
 }
 
-fn parse_cron(expression: &str) -> Result<CronSchedule, ScheduleError> {
-    if expression.split_whitespace().count() != 6 {
+fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
+    let fields: Vec<_> = expression.split_whitespace().collect();
+    let [second, minute, hour, day, month, weekday] = fields.as_slice() else {
         return Err(ScheduleError::InvalidCronFieldCount);
-    }
-    CronSchedule::from_str(&format!("{expression} *")).map_err(|error| ScheduleError::InvalidCron(error.to_string()))
+    };
+    let invalid = || ScheduleError::InvalidCron(expression.to_owned());
+    let second = normalize_cron_field(second, 0, 59, &[]).ok_or_else(invalid)?;
+    let minute = normalize_cron_field(minute, 0, 59, &[]).ok_or_else(invalid)?;
+    let hour = normalize_cron_field(hour, 0, 23, &[]).ok_or_else(invalid)?;
+    let day = normalize_cron_field(&day.replace('?', "*"), 1, 31, &[]).ok_or_else(invalid)?;
+    let month = normalize_cron_field(
+        month,
+        1,
+        12,
+        &[
+            "january",
+            "february",
+            "march",
+            "april",
+            "may",
+            "june",
+            "july",
+            "august",
+            "september",
+            "october",
+            "november",
+            "december",
+        ],
+    )
+    .ok_or_else(invalid)?;
+    let weekday = normalize_cron_field(
+        &weekday.replace('?', "*"),
+        1,
+        7,
+        &[
+            "sunday",
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+        ],
+    )
+    .ok_or_else(invalid)?;
+    // Keep the original UTC dialect: Sunday is 1, both day fields must match,
+    // and the implicit year field spans 1970 through 2100.
+    CronParser::builder()
+        .seconds(Seconds::Required)
+        .year(Year::Required)
+        .alternative_weekdays(true)
+        .dom_and_dow(true)
+        .build()
+        .parse(&format!("{second} {minute} {hour} {day} {month} {weekday} 1970-2100"))
+        .map_err(|error| ScheduleError::InvalidCron(error.to_string()))
+}
+
+fn normalize_cron_field(field: &str, min: u16, max: u16, names: &[&str]) -> Option<String> {
+    let number = |value: &str| {
+        let ordinal = value.parse::<u16>().ok()?;
+        (value.bytes().all(|byte| byte.is_ascii_digit()) && (min..=max).contains(&ordinal)).then_some(ordinal)
+    };
+    let name = |value: &str| {
+        let value = match value.to_ascii_lowercase().as_str() {
+            "tues" => "tue",
+            "thurs" => "thu",
+            _ => value,
+        };
+        names.iter().zip(1..).find_map(|(full, ordinal)| {
+            (value.eq_ignore_ascii_case(full) || value.eq_ignore_ascii_case(&full[..3])).then_some(ordinal)
+        })
+    };
+    field
+        .split(',')
+        .map(|item| {
+            let (range, step) = match item.split_once('/') {
+                Some((range, step)) => {
+                    if !step.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    let step = step.parse::<u16>().ok()?;
+                    if !(1..=max).contains(&step) {
+                        return None;
+                    }
+                    (range, Some(step))
+                }
+                None => (item, None),
+            };
+            let (start, end) = if range == "*" {
+                return Some(step.map_or_else(|| "*".to_owned(), |step| format!("*/{step}")));
+            } else if let Some((start, end)) = range.split_once('-') {
+                let bounds = || Some((number(start)?, number(end)?));
+                bounds().or_else(|| Some((name(start)?, name(end)?)))?
+            } else if let Some(step) = step {
+                return Some(format!("{}-{max}/{step}", number(range)?));
+            } else {
+                return Some(number(range).or_else(|| name(range))?.to_string());
+            };
+            if start > end {
+                return None;
+            }
+            Some(match step {
+                Some(step) => format!("{start}-{end}/{step}"),
+                None => format!("{start}-{end}"),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|items| items.join(","))
+}
+
+fn next_cron(schedule: &Cron, after: OffsetDateTime) -> Result<OffsetDateTime, ScheduleError> {
+    let timestamp = Timestamp::from_second(after.unix_timestamp()).map_err(|_| ScheduleError::DateOutOfRange)?;
+    let next = schedule
+        .find_next_occurrence(&timestamp.to_zoned_datetime(TimeZone::UTC), false)
+        .map_err(|_| ScheduleError::NoFutureOccurrence)?;
+    OffsetDateTime::from_unix_timestamp(next.timestamp().as_second()).map_err(|_| ScheduleError::DateOutOfRange)
 }
 
 #[cfg(test)]
@@ -227,7 +338,7 @@ mod tests {
     use std::{num::NonZeroU16, time::Duration};
 
     use super::{MisfirePolicy, ScheduleDefinition, ScheduleError};
-    use chrono::{TimeZone, Utc};
+    use time::macros::datetime;
 
     #[test]
     fn validates_interval_and_six_field_cron_definitions() {
@@ -253,15 +364,15 @@ mod tests {
     #[test]
     fn interval_misfire_policies_are_bounded() {
         let definition = ScheduleDefinition::interval(Duration::from_secs(10)).unwrap();
-        let first = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let now = first + chrono::TimeDelta::seconds(35);
+        let first = datetime!(2026-01-01 00:00:00 UTC);
+        let now = first + time::Duration::seconds(35);
 
         let skipped = definition.materialize(first, now, MisfirePolicy::Skip).unwrap();
         assert_eq!(skipped.occurrences, vec![first]);
-        assert_eq!(skipped.next_run_at, first + chrono::TimeDelta::seconds(45));
+        assert_eq!(skipped.next_run_at, first + time::Duration::seconds(45));
 
         let latest = definition.materialize(first, now, MisfirePolicy::Latest).unwrap();
-        assert_eq!(latest.occurrences, vec![first + chrono::TimeDelta::seconds(30)]);
+        assert_eq!(latest.occurrences, vec![first + time::Duration::seconds(30)]);
 
         let caught_up = definition
             .materialize(
@@ -272,34 +383,25 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(
-            caught_up.occurrences,
-            vec![first, first + chrono::TimeDelta::seconds(10)]
-        );
-        assert_eq!(caught_up.next_run_at, first + chrono::TimeDelta::seconds(45));
+        assert_eq!(caught_up.occurrences, vec![first, first + time::Duration::seconds(10)]);
+        assert_eq!(caught_up.next_run_at, first + time::Duration::seconds(45));
     }
 
     #[test]
     fn cron_latest_finds_the_last_due_occurrence_without_scanning_backlog() {
         let definition = ScheduleDefinition::cron("0 */5 * * * *").unwrap();
-        let first = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 1, 2, 12, 3, 0).unwrap();
+        let first = datetime!(2026-01-01 00:00:00 UTC);
+        let now = datetime!(2026-01-02 12:03:00 UTC);
         let materialized = definition.materialize(first, now, MisfirePolicy::Latest).unwrap();
-        assert_eq!(
-            materialized.occurrences,
-            vec![Utc.with_ymd_and_hms(2026, 1, 2, 12, 0, 0).unwrap()]
-        );
-        assert_eq!(
-            materialized.next_run_at,
-            Utc.with_ymd_and_hms(2026, 1, 2, 12, 5, 0).unwrap()
-        );
+        assert_eq!(materialized.occurrences, vec![datetime!(2026-01-02 12:00:00 UTC)]);
+        assert_eq!(materialized.next_run_at, datetime!(2026-01-02 12:05:00 UTC));
     }
 
     #[test]
     fn future_schedule_is_not_materialized() {
         let definition = ScheduleDefinition::interval(Duration::from_secs(10)).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let future = now + chrono::TimeDelta::seconds(10);
+        let now = datetime!(2026-01-01 00:00:00 UTC);
+        let future = now + time::Duration::seconds(10);
         let materialized = definition.materialize(future, now, MisfirePolicy::Latest).unwrap();
         assert!(materialized.occurrences.is_empty());
         assert_eq!(materialized.next_run_at, future);

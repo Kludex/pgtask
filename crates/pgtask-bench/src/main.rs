@@ -166,7 +166,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         store.put_queue(&queue).await?;
     }
     let task_name = TaskName::new("benchmark.noop")?;
-    let delayed_until = chrono::Utc::now() + chrono::TimeDelta::seconds(1);
+    let delayed_until = time::OffsetDateTime::now_utc() + time::Duration::seconds(1);
     let requests: Vec<_> = (0..config.task_count)
         .map(|sequence| {
             let mut request = EnqueueRequest::new(task_name.clone(), json!({"sequence": sequence}));
@@ -189,7 +189,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 ScheduleDefinition::interval(Duration::from_hours(1))?,
                 request,
             );
-            schedule.start_at = Some(chrono::Utc::now());
+            schedule.start_at = Some(time::OffsetDateTime::now_utc());
             store.put_schedule(&schedule).await?;
         }
     } else {

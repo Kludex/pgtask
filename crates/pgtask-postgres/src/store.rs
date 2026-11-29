@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
 use pgtask_core::{
     Checkpoint, EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal, LeaseToken, MisfirePolicy, Queue,
     QueueConfig, QueueName, RetryPolicy, Schedule, ScheduleConfig, ScheduleDefinition, ScheduleError, ScheduleId,
@@ -18,6 +17,7 @@ use sqlx::{
     postgres::{PgListener, PgPoolOptions},
 };
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument, info_span, warn};
 use uuid::Uuid;
@@ -357,7 +357,7 @@ struct SuspendTaskRequest<'a> {
     lease_token: LeaseToken,
     step_name: &'a StepName,
     occurrence: u32,
-    wake_at: Option<DateTime<Utc>>,
+    wake_at: Option<OffsetDateTime>,
     delay_milliseconds: Option<i64>,
 }
 
@@ -888,7 +888,7 @@ impl Store {
 
     pub async fn put_schedule(&self, config: &ScheduleConfig) -> Result<Schedule, PostgresError> {
         Self::validate_request(&config.task)?;
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT statement_timestamp()")
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT statement_timestamp()")
             .fetch_one(&self.pool)
             .await?;
         // A schedule with no occurrence after its first due time could never be materialized.
@@ -990,7 +990,7 @@ impl Store {
         }
         let started_at = std::time::Instant::now();
         let mut transaction = self.pool.begin().await?;
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT statement_timestamp()")
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT statement_timestamp()")
             .fetch_one(&mut *transaction)
             .await?;
         let rows: Vec<ScheduleRow> = sqlx::query_as(
@@ -1020,9 +1020,7 @@ impl Store {
                 Err(error) if is_deterministic_schedule_failure(&error) => {
                     savepoint.rollback().await?;
                     let retry_at = now
-                        .checked_add_signed(
-                            chrono::TimeDelta::from_std(SCHEDULE_FAILURE_RETRY_DELAY).map_err(invalid_number)?,
-                        )
+                        .checked_add(time::Duration::try_from(SCHEDULE_FAILURE_RETRY_DELAY).map_err(invalid_number)?)
                         .ok_or(ScheduleError::DateOutOfRange)?;
                     tracing::warn!(
                         %error,
@@ -1497,8 +1495,8 @@ impl Store {
         lease_token: LeaseToken,
         step_name: &StepName,
         occurrence: u32,
-        wake_at: DateTime<Utc>,
-    ) -> Result<Option<DateTime<Utc>>, PostgresError> {
+        wake_at: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, PostgresError> {
         self.suspend_task(SuspendTaskRequest {
             task_id,
             attempt,
@@ -1519,7 +1517,7 @@ impl Store {
         step_name: &StepName,
         occurrence: u32,
         duration: Duration,
-    ) -> Result<Option<DateTime<Utc>>, PostgresError> {
+    ) -> Result<Option<OffsetDateTime>, PostgresError> {
         let delay_milliseconds =
             i64::try_from(duration.as_millis()).map_err(|_| PostgresError::InvalidSleepDuration)?;
         self.suspend_task(SuspendTaskRequest {
@@ -1534,7 +1532,7 @@ impl Store {
         .await
     }
 
-    async fn suspend_task(&self, request: SuspendTaskRequest<'_>) -> Result<Option<DateTime<Utc>>, PostgresError> {
+    async fn suspend_task(&self, request: SuspendTaskRequest<'_>) -> Result<Option<OffsetDateTime>, PostgresError> {
         let occurrence = i32::try_from(request.occurrence).map_err(invalid_number)?;
         let wake_at: Option<DateTime<Utc>> =
             sqlx::query_scalar("SELECT pgtask.suspend_task($1, $2, $3, $4, $5, $6, $7)")
@@ -1930,7 +1928,7 @@ impl Store {
 async fn materialize_claimed_schedule(
     connection: &mut PgConnection,
     row: ScheduleRow,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<u64, PostgresError> {
     let schedule = Schedule::try_from(row)?;
     let materialization =
@@ -1960,7 +1958,7 @@ async fn materialize_claimed_schedule(
         .occurrences
         .first()
         .map_or(Duration::ZERO, |occurrence| {
-            now.signed_duration_since(*occurrence).to_std().unwrap_or_default()
+            Duration::try_from(now - *occurrence).unwrap_or_default()
         });
     pgtask_otel::record_schedule_occurrences(
         schedule.config.task.queue_name.as_str(),
@@ -1986,13 +1984,13 @@ fn is_deterministic_schedule_failure(error: &PostgresError) -> bool {
 async fn defer_schedule(
     connection: &mut PgConnection,
     schedule_id: Uuid,
-    expected_next_run_at: DateTime<Utc>,
-    retry_at: DateTime<Utc>,
+    expected_next_run_at: OffsetDateTime,
+    retry_at: OffsetDateTime,
 ) -> Result<(), PostgresError> {
     sqlx::query_scalar::<_, i64>("SELECT pgtask.materialize_schedule($1, $2, $3, $4)")
         .bind(schedule_id)
         .bind(expected_next_run_at)
-        .bind(Vec::<DateTime<Utc>>::new())
+        .bind(Vec::<OffsetDateTime>::new())
         .bind(retry_at)
         .fetch_one(&mut *connection)
         .await?;
@@ -2037,9 +2035,9 @@ struct QueueRow {
     idempotency_retention_seconds: i64,
     max_outstanding_tasks: Option<i64>,
     starvation_timeout_seconds: i64,
-    paused_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    paused_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
@@ -2058,10 +2056,10 @@ struct ScheduleRow {
     headers: Value,
     priority: i16,
     max_attempts: i32,
-    next_run_at: DateTime<Utc>,
-    paused_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    next_run_at: OffsetDateTime,
+    paused_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
@@ -2070,9 +2068,9 @@ struct WorkerRow {
     queue_name: String,
     version: String,
     draining: bool,
-    started_at: DateTime<Utc>,
-    heartbeat_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    started_at: OffsetDateTime,
+    heartbeat_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
@@ -2088,7 +2086,7 @@ struct CheckpointRow {
     step_name: String,
     occurrence: i32,
     value: Value,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
@@ -2097,7 +2095,7 @@ struct SignalRow {
     signal_name: String,
     occurrence: i32,
     value: Value,
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
@@ -2117,7 +2115,7 @@ struct TaskResultRow {
     state: String,
     result: Option<Value>,
     error: Option<Value>,
-    completed_at: Option<DateTime<Utc>>,
+    completed_at: Option<OffsetDateTime>,
 }
 
 impl TryFrom<CheckpointRow> for Checkpoint {
@@ -2323,7 +2321,7 @@ struct TaskRow {
     headers: Value,
     state: String,
     priority: i16,
-    run_at: DateTime<Utc>,
+    run_at: OffsetDateTime,
     attempt: i32,
     failed_attempts: i32,
     max_attempts: i32,
@@ -2333,10 +2331,10 @@ struct TaskRow {
     retry_max_delay_milliseconds: Option<i64>,
     lease_token: Option<Uuid>,
     lease_owner: Option<Uuid>,
-    lease_expires_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
+    lease_expires_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    completed_at: Option<OffsetDateTime>,
     result: Option<Value>,
     error: Option<Value>,
 }

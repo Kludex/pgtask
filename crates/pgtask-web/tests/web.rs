@@ -5,7 +5,6 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
 };
-use chrono::{TimeDelta, Utc};
 use pgtask::{
     core::{
         EnqueueRequest, HandlerVersion, QueueConfig, QueueName, RetryPolicy, ScheduleConfig, ScheduleDefinition,
@@ -16,6 +15,7 @@ use pgtask::{
 use pgtask_web::{AdministratorConfig, application, application_with_administrator};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgConnectOptions};
+use time::{Duration as TimeDelta, OffsetDateTime};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -166,7 +166,7 @@ async fn seeded_application(database_url: &str) -> (Router, Store, Uuid, Uuid, U
         ScheduleDefinition::interval(Duration::from_mins(1)).unwrap(),
         scheduled_request,
     );
-    schedule.start_at = Some(Utc::now() - TimeDelta::minutes(1));
+    schedule.start_at = Some(OffsetDateTime::now_utc() - TimeDelta::minutes(1));
     let schedule = store.put_schedule(&schedule).await.unwrap();
     let schedule_id = schedule.config.id;
     let materialized: i64 = sqlx::query_scalar("SELECT pgtask.materialize_schedule($1, $2, $3, $4)")
@@ -336,7 +336,7 @@ async fn schedule_and_worker_lists_are_paginated() {
     let last_schedule = format!("cap-{suffix}-104");
     assert!(next_schedules.find(&first_schedule).unwrap() < next_schedules.find(&last_schedule).unwrap());
 
-    let (started_at, worker_id): (chrono::DateTime<Utc>, Uuid) = sqlx::query_as(
+    let (started_at, worker_id): (OffsetDateTime, Uuid) = sqlx::query_as(
         "SELECT started_at, id FROM pgtask.worker_view WHERE queue_name = $1 \
          ORDER BY started_at DESC, id DESC OFFSET 99 LIMIT 1",
     )
@@ -368,7 +368,9 @@ async fn schedule_and_worker_lists_are_paginated() {
 
     let path = format!(
         "/workers?after_started={}&after_id={worker_id}",
-        started_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        started_at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
     );
     let (_, next_workers) = response(&app, &path).await;
     for worker_id in expected_worker_ids {

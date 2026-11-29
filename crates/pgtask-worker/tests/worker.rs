@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use chrono::{TimeDelta, Utc};
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, QueueConfig, QueueName, RetryPolicy, ScheduleConfig, ScheduleDefinition,
     ScheduleName, SignalName, StepName, TaskId, TaskName, TaskState, WorkerId,
@@ -21,6 +20,7 @@ use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
+use time::{Duration as TimeDelta, OffsetDateTime};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -1047,7 +1047,7 @@ async fn blocked_demand_sampling_allows_heartbeat_progress_and_shutdown() {
         .execute(&mut *queue_lock)
         .await
         .unwrap();
-    let initial_heartbeat: chrono::DateTime<Utc> =
+    let initial_heartbeat: OffsetDateTime =
         sqlx::query_scalar("SELECT heartbeat_at FROM pgtask.workers WHERE queue_name = $1")
             .bind(queue_name.as_str())
             .fetch_one(store.pool())
@@ -1055,7 +1055,7 @@ async fn blocked_demand_sampling_allows_heartbeat_progress_and_shutdown() {
             .unwrap();
     tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
-            let heartbeat: chrono::DateTime<Utc> =
+            let heartbeat: OffsetDateTime =
                 sqlx::query_scalar("SELECT heartbeat_at FROM pgtask.workers WHERE queue_name = $1")
                     .bind(queue_name.as_str())
                     .fetch_one(store.pool())
@@ -2042,7 +2042,7 @@ async fn notification_and_database_deadline_wake_a_delayed_task() {
 
     let mut request = EnqueueRequest::new(task_name, json!({}));
     request.queue_name = queue_name;
-    request.run_at = Some(Utc::now() + TimeDelta::milliseconds(150));
+    request.run_at = Some(OffsetDateTime::now_utc() + TimeDelta::milliseconds(150));
     let task_id = store.enqueue(&request).await.unwrap().task_id;
     tokio::time::timeout(TEST_TIMEOUT, async {
         loop {
@@ -2101,7 +2101,7 @@ async fn schedule_notifications_reset_the_database_deadline_timer() {
         ScheduleDefinition::interval(Duration::from_hours(1)).unwrap(),
         request,
     );
-    schedule_config.start_at = Some(Utc::now() + TimeDelta::milliseconds(150));
+    schedule_config.start_at = Some(OffsetDateTime::now_utc() + TimeDelta::milliseconds(150));
     let schedule = store.put_schedule(&schedule_config).await.unwrap();
 
     tokio::time::timeout(TEST_TIMEOUT, executed.notified()).await.unwrap();
@@ -2143,7 +2143,7 @@ async fn worker_reconciles_code_declared_schedules_before_starting() {
         ScheduleDefinition::interval(Duration::from_hours(1)).unwrap(),
         request,
     );
-    schedule_config.start_at = Some(Utc::now() + TimeDelta::milliseconds(100));
+    schedule_config.start_at = Some(OffsetDateTime::now_utc() + TimeDelta::milliseconds(100));
     let schedule_id = schedule_config.id;
     let mut worker_config = WorkerConfig::new(queue_name);
     worker_config.declared_schedules.push(schedule_config);
@@ -2454,7 +2454,7 @@ async fn durable_sleep_variants_release_the_worker_and_resume_once() {
                 .sleep_until(
                     &StepName::new("short-sleep-until").unwrap(),
                     0,
-                    Utc::now() + TimeDelta::milliseconds(50),
+                    OffsetDateTime::now_utc() + TimeDelta::milliseconds(50),
                 )
                 .await?;
             Ok(json!({"resumed": true}))

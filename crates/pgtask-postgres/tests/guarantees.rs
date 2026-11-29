@@ -6,13 +6,13 @@
 
 use std::{num::NonZeroU32, time::Duration};
 
-use chrono::{TimeDelta, Utc};
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, LeaseToken, QueueName, SignalName, StepName, Task, TaskId, TaskName, TaskState,
     WorkerId,
 };
 use pgtask_postgres::{SpawnRequest, Store};
 use serde_json::json;
+use time::{Duration as TimeDelta, OffsetDateTime};
 use uuid::Uuid;
 
 fn database_url() -> Option<String> {
@@ -402,7 +402,7 @@ async fn claim_ignores_a_task_whose_handler_version_it_does_not_declare() {
     let mut enqueued = request(&task_name, &queue, 5, 0);
     enqueued.handler_version = v1;
     let task_id = store.enqueue(&enqueued).await.unwrap().task_id;
-    enqueued.run_at = Some(Utc::now() - TimeDelta::minutes(10));
+    enqueued.run_at = Some(OffsetDateTime::now_utc() - TimeDelta::minutes(10));
     let starved_task_id = store.enqueue(&enqueued).await.unwrap().task_id;
 
     let mismatched = store
@@ -835,7 +835,7 @@ async fn the_current_attempt_without_its_lease_token_cannot_drive_a_transition()
     );
     assert_eq!(
         store
-            .sleep_until(sleep.id, sleep.attempt, forged, &step, 0, Utc::now())
+            .sleep_until(sleep.id, sleep.attempt, forged, &step, 0, OffsetDateTime::now_utc())
             .await
             .unwrap(),
         None,

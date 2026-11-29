@@ -8,7 +8,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
-chrono.workspace = true
+time.workspace = true
 pgtask-core = { path = "../pgtask-core", version = "0.1.0" }
 pgtask-otel = { path = "../pgtask-otel", version = "0.1.0" }
 serde_json.workspace = true
