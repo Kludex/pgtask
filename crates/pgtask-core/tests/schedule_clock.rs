@@ -99,6 +99,12 @@ fn a_cron_schedule_reports_discarded_occurrences() {
     let latest = schedule.materialize(first_due, now, MisfirePolicy::Latest).unwrap();
     assert_eq!(latest.occurrences.len(), 1);
     assert_eq!(latest.skipped, 5, "00:00 through 05:00 are due, one is kept");
+
+    // A stale cursor may no longer point at an occurrence of the schedule.
+    assert!(matches!(
+        schedule.materialize(datetime!(2026-08-15 05:15:00 UTC), now, MisfirePolicy::Latest),
+        Err(ScheduleError::NoFutureOccurrence)
+    ));
 }
 
 #[test]

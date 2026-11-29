@@ -1,8 +1,8 @@
 use std::{num::NonZeroU32, str::FromStr, time::Duration};
 
 use pgtask_core::{
-    EnqueueRequest, HandlerVersion, LeaseToken, NameError, QueueConfig, QueueName, RetryPolicy, ScheduleId,
-    ScheduleName, SignalName, StepName, StorageProtocolRange, TaskId, TaskName, TaskState, WorkerId,
+    Checkpoint, EnqueueRequest, HandlerVersion, LeaseToken, NameError, QueueConfig, QueueName, RetryPolicy, ScheduleId,
+    ScheduleName, SignalName, StepName, StorageProtocolRange, TaskId, TaskName, TaskResult, TaskState, WorkerId,
 };
 use serde_json::json;
 use time::macros::datetime;
@@ -91,28 +91,11 @@ fn task_defaults_and_states_are_explicit() {
     assert_eq!(queue.max_outstanding_tasks, None);
     assert_eq!(queue.starvation_timeout, Duration::from_mins(5));
 
-    let mut request = EnqueueRequest::new(TaskName::new("types.task").unwrap(), json!({"value": 42}));
+    let request = EnqueueRequest::new(TaskName::new("types.task").unwrap(), json!({"value": 42}));
     assert_eq!(request.queue_name, QueueName::default());
     assert_eq!(request.handler_version, HandlerVersion::default());
     assert_eq!(request.max_attempts, 5);
     assert_eq!(request.payload, json!({"value": 42}));
-    for (timestamp, wire_value) in [
-        (datetime!(2026-11-29 13:51:25 UTC), "2026-11-29T13:51:25Z"),
-        (datetime!(2026-11-29 13:51:25.5 UTC), "2026-11-29T13:51:25.500Z"),
-        (datetime!(2026-11-29 13:51:25.87359 UTC), "2026-11-29T13:51:25.873590Z"),
-        (
-            datetime!(2026-11-29 13:51:25.12345678 +01:00),
-            "2026-11-29T12:51:25.123456780Z",
-        ),
-    ] {
-        request.run_at = Some(timestamp);
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["run_at"], wire_value);
-        assert_eq!(
-            serde_json::from_value::<EnqueueRequest>(value).unwrap().run_at,
-            Some(timestamp)
-        );
-    }
 
     for (state, name, terminal) in [
         (TaskState::Pending, "pending", false),
@@ -125,6 +108,43 @@ fn task_defaults_and_states_are_explicit() {
         assert_eq!(state.as_str(), name);
         assert_eq!(state.is_terminal(), terminal);
         assert_eq!(serde_json::from_value::<TaskState>(json!(name)).unwrap(), state);
+    }
+}
+
+#[test]
+fn task_timestamps_keep_their_wire_precision() {
+    for (timestamp, wire_value) in [
+        (datetime!(2026-11-29 13:51:25 UTC), "2026-11-29T13:51:25Z"),
+        (datetime!(2026-11-29 13:51:25.5 UTC), "2026-11-29T13:51:25.500Z"),
+        (datetime!(2026-11-29 13:51:25.87359 UTC), "2026-11-29T13:51:25.873590Z"),
+        (
+            datetime!(2026-11-29 13:51:25.12345678 +01:00),
+            "2026-11-29T12:51:25.123456780Z",
+        ),
+    ] {
+        let checkpoint = Checkpoint {
+            task_id: TaskId::new(),
+            handler_version: HandlerVersion::default(),
+            step_name: StepName::new("step").unwrap(),
+            occurrence: 0,
+            value: json!(42),
+            created_at: timestamp,
+        };
+        let result = TaskResult {
+            state: TaskState::Succeeded,
+            result: Some(json!(42)),
+            error: None,
+            completed_at: Some(timestamp),
+        };
+        let checkpoint_json = serde_json::to_value(&checkpoint).unwrap();
+        let result_json = serde_json::to_value(&result).unwrap();
+        assert_eq!(checkpoint_json["created_at"], wire_value);
+        assert_eq!(result_json["completed_at"], wire_value);
+        assert_eq!(
+            serde_json::from_value::<Checkpoint>(checkpoint_json).unwrap(),
+            checkpoint
+        );
+        assert_eq!(serde_json::from_value::<TaskResult>(result_json).unwrap(), result);
     }
 }
 
