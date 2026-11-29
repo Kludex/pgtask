@@ -5,6 +5,7 @@ use pgtask_core::{
     ScheduleName, SignalName, StepName, StorageProtocolRange, TaskId, TaskName, TaskState, WorkerId,
 };
 use serde_json::json;
+use time::macros::datetime;
 use uuid::Uuid;
 
 #[test]
@@ -90,11 +91,28 @@ fn task_defaults_and_states_are_explicit() {
     assert_eq!(queue.max_outstanding_tasks, None);
     assert_eq!(queue.starvation_timeout, Duration::from_mins(5));
 
-    let request = EnqueueRequest::new(TaskName::new("types.task").unwrap(), json!({"value": 42}));
+    let mut request = EnqueueRequest::new(TaskName::new("types.task").unwrap(), json!({"value": 42}));
     assert_eq!(request.queue_name, QueueName::default());
     assert_eq!(request.handler_version, HandlerVersion::default());
     assert_eq!(request.max_attempts, 5);
     assert_eq!(request.payload, json!({"value": 42}));
+    for (timestamp, wire_value) in [
+        (datetime!(2026-11-29 13:51:25 UTC), "2026-11-29T13:51:25Z"),
+        (datetime!(2026-11-29 13:51:25.5 UTC), "2026-11-29T13:51:25.500Z"),
+        (datetime!(2026-11-29 13:51:25.87359 UTC), "2026-11-29T13:51:25.873590Z"),
+        (
+            datetime!(2026-11-29 13:51:25.12345678 +01:00),
+            "2026-11-29T12:51:25.123456780Z",
+        ),
+    ] {
+        request.run_at = Some(timestamp);
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["run_at"], wire_value);
+        assert_eq!(
+            serde_json::from_value::<EnqueueRequest>(value).unwrap().run_at,
+            Some(timestamp)
+        );
+    }
 
     for (state, name, terminal) in [
         (TaskState::Pending, "pending", false),

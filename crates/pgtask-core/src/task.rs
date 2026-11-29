@@ -63,7 +63,7 @@ pub struct Checkpoint {
     pub step_name: StepName,
     pub occurrence: u32,
     pub value: Value,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -73,7 +73,7 @@ pub struct Signal {
     pub name: SignalName,
     pub occurrence: u32,
     pub value: Value,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -110,7 +110,7 @@ pub struct TaskResult {
     pub state: TaskState,
     pub result: Option<Value>,
     pub error: Option<Value>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "crate::timestamp::option")]
     pub completed_at: Option<OffsetDateTime>,
 }
 
@@ -120,7 +120,7 @@ pub struct EnqueueRequest {
     pub handler_version: HandlerVersion,
     pub payload: Value,
     pub queue_name: QueueName,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "crate::timestamp::option")]
     pub run_at: Option<OffsetDateTime>,
     pub priority: i16,
     pub max_attempts: u16,
@@ -161,7 +161,7 @@ pub struct Task {
     pub headers: Map<String, Value>,
     pub state: TaskState,
     pub priority: i16,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub run_at: OffsetDateTime,
     pub attempt: u16,
     pub failed_attempts: u16,
@@ -169,13 +169,13 @@ pub struct Task {
     pub retry_policy: Option<RetryPolicy>,
     pub lease_token: Option<LeaseToken>,
     pub lease_owner: Option<WorkerId>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "crate::timestamp::option")]
     pub lease_expires_at: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "crate::timestamp::option")]
     pub completed_at: Option<OffsetDateTime>,
     pub result: Option<Value>,
     pub error: Option<Value>,

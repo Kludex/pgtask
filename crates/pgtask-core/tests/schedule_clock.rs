@@ -126,6 +126,16 @@ fn stored_cron_expressions_keep_their_existing_utc_meaning() {
         Err(ScheduleError::NoFutureOccurrence)
     ));
 
+    for (expression, expected) in [
+        ("0 0 0 1,* * *", datetime!(2026-01-02 00:00:00 UTC)),
+        ("0 0 0 * * ?,1", datetime!(2026-01-02 00:00:00 UTC)),
+        ("1, 0 0 * * *", datetime!(2026-01-01 00:00:01 UTC)),
+        ("0 0 0 /5 * *", datetime!(2026-01-01 05:00:00 UTC)),
+    ] {
+        let schedule = ScheduleDefinition::cron(expression).unwrap();
+        assert_eq!(schedule.next_after(after).unwrap(), expected, "{expression}");
+    }
+
     for expression in ["0 0 0 * * 0", "0 0 0 * * SAT-SUN", "0 */0 * * * *", "0 */+5 * * * *"] {
         assert!(matches!(
             ScheduleDefinition::cron(expression),

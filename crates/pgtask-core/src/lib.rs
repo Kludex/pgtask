@@ -4,6 +4,7 @@ mod identifier;
 mod retry;
 mod schedule;
 mod task;
+mod timestamp;
 
 pub use identifier::{
     HandlerVersion, LeaseToken, NameError, QueueName, ScheduleId, ScheduleName, SignalName, StepName, TaskId, TaskName,

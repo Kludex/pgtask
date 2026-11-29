@@ -216,10 +216,24 @@ fn interval_milliseconds(every: Duration) -> Result<i64, ScheduleError> {
 }
 
 fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
-    let fields: Vec<_> = expression.split_whitespace().collect();
-    let [second, minute, hour, day, month, weekday] = fields.as_slice() else {
-        return Err(ScheduleError::InvalidCronFieldCount);
-    };
+    let mut fields: [&str; 6] = expression
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| ScheduleError::InvalidCronFieldCount)?;
+    // The old parser could consume a space inside a list or step, then use the
+    // appended wildcard for the missing weekday (its year field was optional).
+    let joined;
+    if let Some(index) = fields.windows(2).position(|pair| {
+        (pair[0].ends_with(',') && pair[1].starts_with(|ch: char| ch.is_ascii_alphanumeric()))
+            || (pair[0].ends_with(|ch: char| ch.is_ascii_alphanumeric()) && pair[1].starts_with('/'))
+    }) {
+        joined = format!("{}{}", fields[index], fields[index + 1]);
+        fields[index] = &joined;
+        fields[index + 1..].rotate_left(1);
+        fields[5] = "*";
+    }
+    let [second, minute, hour, day, month, weekday] = fields;
     let invalid = || ScheduleError::InvalidCron(expression.to_owned());
     let second = normalize_cron_field(second, 0, 59, &[]).ok_or_else(invalid)?;
     let minute = normalize_cron_field(minute, 0, 59, &[]).ok_or_else(invalid)?;
@@ -322,7 +336,14 @@ fn normalize_cron_field(field: &str, min: u16, max: u16, names: &[&str]) -> Opti
             })
         })
         .collect::<Option<Vec<_>>>()
-        .map(|items| items.join(","))
+        .map(|items| {
+            // A bare wildcard covers the field, but validate the rest of the list too.
+            if items.iter().any(|item| item == "*") {
+                "*".to_owned()
+            } else {
+                items.join(",")
+            }
+        })
 }
 
 fn next_cron(schedule: &Cron, after: OffsetDateTime) -> Result<OffsetDateTime, ScheduleError> {

@@ -321,14 +321,14 @@ pub fn schedule(detail: &ScheduleDetail, administrator: bool) -> String {
 }
 
 pub fn workers(workers: &[WorkerSummary], next: Option<(OffsetDateTime, uuid::Uuid)>) -> String {
-    let pagination = next.map_or_else(String::new, |(started, id)| {
-        format!(
-            "<div class=\"pagination\"><a href=\"/workers?after_started={}&amp;after_id={id}\">Next page</a></div>",
-            started
-                .format(&Rfc3339)
-                .expect("PostgreSQL worker timestamp formats as RFC 3339"),
-        )
-    });
+    let pagination = next
+        .and_then(|(started, id)| {
+            let started = started.to_offset(UtcOffset::UTC).format(&Rfc3339).ok()?;
+            Some(format!(
+                "<div class=\"pagination\"><a href=\"/workers?after_started={started}&amp;after_id={id}\">Next page</a></div>"
+            ))
+        })
+        .unwrap_or_default();
     let body = format!(
         "<h1>Workers</h1><table><tr><th>ID</th><th>Queue</th><th>Version</th><th>Status</th><th>Draining</th>\
          <th>Heartbeat</th><th>Expires</th></tr>{}</table>{pagination}",
