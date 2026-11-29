@@ -13,7 +13,7 @@ use pgtask::{
         EnqueueRequest, HandlerVersion, QueueName, RetryPolicy, SignalName, StepName, Task, TaskId, TaskName,
         TaskResult,
     },
-    postgres::{Store, StoreConfig, TaskResultWait},
+    postgres::{Store, StoreConfig, TaskChanges, TaskResultWait},
     worker::{HandlerError, HandlerRegistry, TaskContext, Worker, WorkerConfig},
 };
 use pyo3::{
@@ -36,6 +36,22 @@ create_exception!(_native, NonRetryableError, PyException);
 struct PythonClient {
     config: StoreConfig,
     store: Store,
+}
+
+#[pyclass(name = "TaskChanges")]
+struct PythonTaskChanges {
+    changes: Arc<tokio::sync::Mutex<TaskChanges>>,
+}
+
+#[pymethods]
+impl PythonTaskChanges {
+    fn wait<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let changes = self.changes.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            changes.lock().await.wait().await;
+            Ok(())
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -190,6 +206,17 @@ impl PythonClient {
                 TaskResultWait::Ready(result) => result_to_python(Some(result)),
                 TaskResultWait::NotFound | TaskResultWait::TimedOut => result_to_python(None),
             }
+        })
+    }
+
+    fn task_changes<'py>(&self, py: Python<'py>, task_id: &str) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let task_id = task_id.parse().map_err(value_error)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let changes = store.task_changes(task_id).await.map_err(runtime_error)?;
+            Ok(PythonTaskChanges {
+                changes: Arc::new(tokio::sync::Mutex::new(changes)),
+            })
         })
     }
 
@@ -703,6 +730,7 @@ fn handler_error(error: &HandlerError) -> PyErr {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     pgtask::otel::configure_propagation();
     module.add_class::<PythonClient>()?;
+    module.add_class::<PythonTaskChanges>()?;
     module.add_class::<PythonTaskContext>()?;
     module.add_class::<PythonWorker>()?;
     module.add("TaskSuspended", module.py().get_type::<TaskSuspended>())?;

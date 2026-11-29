@@ -146,7 +146,15 @@ Comparable designs include [Azure Functions dynamic concurrency](https://learn.m
 
 Every worker owns a session connection that listens to the deterministic `pgtask_ready_*` shards for its queues, plus `pgtask_schedule` and `pgtask_wait`. Result clients listen to the deterministic `pgtask_result_*` shard for the task. Enqueue and reschedule transactions notify the matching ready shard. Schedule mutations notify the schedule channel so replicas recalculate their database-derived deadline. Signal-wait registration notifies the wait channel so replicas recalculate the next database timeout. Terminal transitions notify the matching result shard and resume durable result waits. Notifications are the normal dispatch path.
 
-The listener connects and commits `LISTEN` before the worker starts claiming. It reconnects automatically after failover. A low-frequency reconciliation poll covers notifications lost during disconnects because PostgreSQL notifications are not durable. Deployments must provide session-capable connections for listeners; transaction-pooling proxies cannot replace this runtime requirement.
+Task progress subscriptions also listen on the matching `pgtask_checkpoint_*` shard. After the Rust store commits a
+checkpoint for a task, it batches the task ID and sends a best-effort wakeup in a separate transaction. Checkpoints
+that PostgreSQL records itself, when a child finishes or a wait times out, rely on the subscriber's periodic refresh.
+Applications read current state after each wakeup.
+
+The listener connects and commits `LISTEN` before the worker starts claiming or a progress subscriber takes its
+initial snapshot. It reconnects automatically after failover. A low-frequency reconciliation poll covers missed
+notifications because PostgreSQL notifications are not durable. Deployments must provide session-capable connections
+for listeners; transaction-pooling proxies cannot replace this runtime requirement.
 
 ## Scheduling
 

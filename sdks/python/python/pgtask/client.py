@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -255,6 +255,9 @@ class TaskHandle(Generic[ResultT]):
     async def result(self, timeout: float | None = None) -> TaskResult[ResultT] | None:
         return await self._client.wait_result(self.id, timeout)
 
+    def changes(self) -> AsyncGenerator[None, None]:
+        return self._client.task_changes(self.id)
+
     async def signal(self, name: str, value: JSONValue, occurrence: int = 0) -> JSONValue:
         return await self._client.emit_signal(self.id, name, value, occurrence)
 
@@ -308,6 +311,17 @@ class Client:
     async def wait_result(self, task_id: str, timeout: float | None = None) -> TaskResult[Any] | None:
         result = await self._native.wait_result(task_id, timeout)
         return TaskResult.from_native(result) if result is not None else None
+
+    async def task_changes(self, task_id: str) -> AsyncGenerator[None, None]:
+        """Yield an initial wakeup, then wakeups to reread task progress or completion.
+
+        The subscription starts before the first yield. Wakeups are hints and can be coalesced or missed.
+        Stop iterating when no more reads are needed.
+        """
+        subscription = await self._native.task_changes(task_id)
+        while True:
+            yield
+            await subscription.wait()
 
     async def emit_signal(self, task_id: str, name: str, value: JSONValue, occurrence: int = 0) -> JSONValue:
         return cast(JSONValue, await self._native.emit_signal(task_id, name, occurrence, value))

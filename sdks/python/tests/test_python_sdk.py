@@ -5,6 +5,7 @@ import inspect
 import os
 import traceback
 from collections.abc import Callable, Coroutine
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, cast
@@ -138,6 +139,46 @@ async def test_python_worker_executes_a_registered_async_handler() -> None:
     assert attempts == [(1, 0), (2, 1)]
     worker.shutdown()
     await running
+
+
+@pytest.mark.anyio
+async def test_task_changes_wake_on_checkpoint_and_completion() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-changes-{os.urandom(8).hex()}")
+    finish = asyncio.Event()
+
+    @registry.task("python.progress")
+    async def progress(task: Task, payload: int) -> int:
+        async def snapshot() -> int:
+            return payload
+
+        await task.step("progress", snapshot)
+        await finish.wait()
+        return payload
+
+    handle = await client.enqueue(progress.request(50))
+    worker = Worker(database_url, registry)
+    async with aclosing(handle.changes()) as changes:
+        await anext(changes)
+        initial = await handle.inspect()
+        assert initial is not None and initial.state == "pending"
+        running = asyncio.create_task(worker.run())
+        try:
+            # Both wakes must arrive before the SDK's periodic fallback.
+            await asyncio.wait_for(anext(changes), timeout=5)
+            active = await handle.inspect()
+            assert active is not None and active.state == "running"
+
+            finish.set()
+            await asyncio.wait_for(anext(changes), timeout=5)
+            final = await handle.inspect()
+            assert final is not None and final.state == "succeeded"
+        finally:
+            finish.set()
+            worker.shutdown()
+            await running
 
 
 async def wait_for_claim_batches(

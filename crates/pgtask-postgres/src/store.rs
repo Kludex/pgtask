@@ -19,12 +19,16 @@ use sqlx::{
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::{Instrument, info_span};
+use tracing::{Instrument, info_span, warn};
 use uuid::Uuid;
 
 static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const UNDEFINED_SCHEMA: &str = "3F000";
+const CHECKPOINT_NOTIFICATION_BATCH: usize = 4_096;
+const CHECKPOINT_NOTIFICATION_DELAY: Duration = Duration::from_millis(10);
+const TASK_CHANGES_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const TASK_CHANGES_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
 
 /// How long a schedule that cannot be materialized waits before a worker tries it again.
 pub const SCHEDULE_FAILURE_RETRY_DELAY: Duration = Duration::from_mins(1);
@@ -144,6 +148,7 @@ impl StoreConfig {
 pub struct Store {
     pool: PgPool,
     notifications: Arc<NotificationHub>,
+    checkpoint_notifications: mpsc::Sender<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,14 +174,16 @@ pub struct ReadyListener {
 }
 
 impl ReadyListener {
+    fn matches(&self, notification: &Notification) -> bool {
+        self.filters
+            .get(notification.channel())
+            .is_some_and(|payload| payload.as_ref().is_none_or(|payload| payload == notification.payload()))
+    }
+
     pub async fn recv(&mut self) -> Result<Notification, PostgresError> {
         loop {
             match self.receiver.recv().await {
-                Ok(NotificationEvent::Ready(notification))
-                    if self.filters.get(notification.channel()).is_some_and(|payload| {
-                        payload.as_ref().is_none_or(|payload| payload == notification.payload())
-                    }) =>
-                {
+                Ok(NotificationEvent::Ready(notification)) if self.matches(&notification) => {
                     return Ok(notification);
                 }
                 Ok(NotificationEvent::Ready(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -188,6 +195,60 @@ impl ReadyListener {
             }
         }
     }
+
+    // Unlike recv(), a change listener treats a buffer overrun as a wakeup: the caller
+    // reads current state, so it doesn't need the notifications it missed.
+    async fn recv_change(&mut self) -> bool {
+        loop {
+            match self.receiver.recv().await {
+                Ok(NotificationEvent::Ready(notification)) if !self.matches(&notification) => {}
+                Ok(NotificationEvent::Disconnected(_)) | Err(broadcast::error::RecvError::Closed) => return false,
+                _ => return true,
+            }
+        }
+    }
+}
+
+/// Wakeups for a task's checkpoints and terminal transitions.
+pub struct TaskChanges {
+    store: Store,
+    task_id: TaskId,
+    listener: Option<ReadyListener>,
+}
+
+impl TaskChanges {
+    /// Wait for a change, a reconnect, a notification buffer overrun or 30 seconds of inactivity.
+    ///
+    /// Subscription failures after the first are retried until the next refresh, because the caller
+    /// rereads state either way.
+    pub async fn wait(&mut self) {
+        let refresh = tokio::time::Instant::now() + TASK_CHANGES_REFRESH_INTERVAL;
+        loop {
+            if let Some(listener) = &mut self.listener {
+                // A disconnect falls through to resubscribe; the caller rereads after the reconnect.
+                if tokio::time::timeout_at(refresh, listener.recv_change()).await != Ok(false) {
+                    return;
+                }
+                self.listener = None;
+            }
+            match self.store.subscribe_task_changes(self.task_id).await {
+                Ok(listener) => {
+                    self.listener = Some(listener);
+                    return;
+                }
+                Err(error) => warn!(%error, task_id = %self.task_id, "task change subscription failed"),
+            }
+            if tokio::time::Instant::now() + TASK_CHANGES_RESUBSCRIBE_DELAY >= refresh {
+                tokio::time::sleep_until(refresh).await;
+                return;
+            }
+            tokio::time::sleep(TASK_CHANGES_RESUBSCRIBE_DELAY).await;
+        }
+    }
+}
+
+fn checkpoint_channel(result_channel: &str) -> String {
+    result_channel.replacen("pgtask_result_", "pgtask_checkpoint_", 1)
 }
 
 #[derive(Clone, Debug)]
@@ -329,6 +390,41 @@ impl NotificationHub {
     }
 }
 
+async fn notify_checkpoints(pool: PgPool, mut pending: mpsc::Receiver<Uuid>) {
+    let mut task_ids = Vec::new();
+    while let Some(task_id) = pending.recv().await {
+        task_ids.push(task_id);
+        tokio::time::sleep(CHECKPOINT_NOTIFICATION_DELAY).await;
+        for _ in 1..CHECKPOINT_NOTIFICATION_BATCH {
+            let Ok(task_id) = pending.try_recv() else {
+                break;
+            };
+            task_ids.push(task_id);
+        }
+        task_ids.sort_unstable();
+        task_ids.dedup();
+
+        // Match result_channel's shard assignment without requiring the worker role
+        // to have EXECUTE on that producer function.
+        if let Err(error) = sqlx::query(
+            r"
+            SELECT pg_notify(
+                'pgtask_checkpoint_' || lpad(((hashtextextended(task_id::text, 0) & 63)::integer)::text, 2, '0'),
+                task_id::text
+            )
+            FROM unnest($1::uuid[]) AS tasks(task_id)
+            ",
+        )
+        .bind(&task_ids)
+        .execute(&pool)
+        .await
+        {
+            warn!(%error, "checkpoint wakeup batch could not be sent");
+        }
+        task_ids.clear();
+    }
+}
+
 async fn run_notification_hub(
     pool: PgPool,
     mut commands: mpsc::Receiver<NotificationCommand>,
@@ -421,10 +517,7 @@ impl Store {
             .max_connections(config.listener_connections.get())
             .connect(&config.listener_url)
             .await?;
-        Ok(Self {
-            pool,
-            notifications: NotificationHub::start(listener_pool),
-        })
+        Ok(Self::from_pools(pool, listener_pool))
     }
 
     pub fn from_pool(pool: PgPool) -> Self {
@@ -432,9 +525,12 @@ impl Store {
     }
 
     pub fn from_pools(pool: PgPool, listener_pool: PgPool) -> Self {
+        let (checkpoint_notifications, pending) = mpsc::channel(CHECKPOINT_NOTIFICATION_BATCH);
+        tokio::spawn(notify_checkpoints(pool.clone(), pending));
         Self {
             pool,
             notifications: NotificationHub::start(listener_pool),
+            checkpoint_notifications,
         }
     }
 
@@ -514,13 +610,43 @@ impl Store {
     }
 
     pub async fn result_listener(&self, task_id: TaskId) -> Result<ReadyListener, PostgresError> {
-        let channel: String = sqlx::query_scalar("SELECT pgtask.result_channel($1)")
-            .bind(task_id.as_uuid())
-            .fetch_one(&self.pool)
-            .await?;
+        let channel = self.task_result_channel(task_id).await?;
         self.notifications
             .subscribe(HashMap::from([(channel, Some(task_id.to_string()))]))
             .await
+    }
+
+    /// Register for task changes before reading the initial snapshot.
+    pub async fn task_changes(&self, task_id: TaskId) -> Result<TaskChanges, PostgresError> {
+        Ok(TaskChanges {
+            store: self.clone(),
+            task_id,
+            listener: Some(self.subscribe_task_changes(task_id).await?),
+        })
+    }
+
+    async fn subscribe_task_changes(&self, task_id: TaskId) -> Result<ReadyListener, PostgresError> {
+        let channel = self.task_result_channel(task_id).await?;
+        let payload = task_id.to_string();
+        self.notifications
+            .subscribe(HashMap::from([
+                (checkpoint_channel(&channel), Some(payload.clone())),
+                (channel, Some(payload)),
+            ]))
+            .await
+    }
+
+    /// Queue a best-effort wakeup for readers of a task whose checkpoints just committed.
+    fn wake_task_changes(&self, task_id: TaskId) {
+        // A full queue only drops a hint.
+        let _ = self.checkpoint_notifications.try_send(task_id.as_uuid());
+    }
+
+    async fn task_result_channel(&self, task_id: TaskId) -> Result<String, PostgresError> {
+        Ok(sqlx::query_scalar("SELECT pgtask.result_channel($1)")
+            .bind(task_id.as_uuid())
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     pub async fn register_worker(
@@ -1064,10 +1190,11 @@ impl Store {
         .instrument(span)
         .await?;
         let result = row.map(EnqueueResult::from);
-        if let Some(result) = result
-            && result.created
-        {
-            pgtask_otel::record_enqueued(request.task.queue_name.as_str(), request.task.task_name.as_str(), 1);
+        if let Some(result) = result {
+            self.wake_task_changes(request.parent_task_id);
+            if result.created {
+                pgtask_otel::record_enqueued(request.task.queue_name.as_str(), request.task.task_name.as_str(), 1);
+            }
         }
         Ok(result)
     }
@@ -1346,7 +1473,11 @@ impl Store {
         .bind(value)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(Checkpoint::try_from).transpose()
+        let checkpoint = row.map(Checkpoint::try_from).transpose()?;
+        if checkpoint.is_some() {
+            self.wake_task_changes(task_id);
+        }
+        Ok(checkpoint)
     }
 
     pub async fn sleep_until(
@@ -1395,16 +1526,20 @@ impl Store {
 
     async fn suspend_task(&self, request: SuspendTaskRequest<'_>) -> Result<Option<DateTime<Utc>>, PostgresError> {
         let occurrence = i32::try_from(request.occurrence).map_err(invalid_number)?;
-        let wake_at = sqlx::query_scalar("SELECT pgtask.suspend_task($1, $2, $3, $4, $5, $6, $7)")
-            .bind(request.task_id.as_uuid())
-            .bind(i32::from(request.attempt))
-            .bind(request.lease_token.as_uuid())
-            .bind(request.step_name.as_str())
-            .bind(occurrence)
-            .bind(request.wake_at)
-            .bind(request.delay_milliseconds)
-            .fetch_one(&self.pool)
-            .await?;
+        let wake_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT pgtask.suspend_task($1, $2, $3, $4, $5, $6, $7)")
+                .bind(request.task_id.as_uuid())
+                .bind(i32::from(request.attempt))
+                .bind(request.lease_token.as_uuid())
+                .bind(request.step_name.as_str())
+                .bind(occurrence)
+                .bind(request.wake_at)
+                .bind(request.delay_milliseconds)
+                .fetch_one(&self.pool)
+                .await?;
+        if wake_at.is_some() {
+            self.wake_task_changes(request.task_id);
+        }
         Ok(wake_at)
     }
 
@@ -1425,6 +1560,8 @@ impl Store {
         .bind(value)
         .fetch_one(&self.pool)
         .await?;
+        // The signal may resolve a registered wait with a checkpoint.
+        self.wake_task_changes(task_id);
         Signal::try_from(row)
     }
 
@@ -1447,7 +1584,11 @@ impl Store {
                 .bind(timeout_milliseconds)
                 .fetch_optional(&self.pool)
                 .await?;
-        row.map(SignalWait::try_from).transpose()
+        let wait = row.map(SignalWait::try_from).transpose()?;
+        if matches!(wait, Some(SignalWait::Ready(_))) {
+            self.wake_task_changes(request.task_id);
+        }
+        Ok(wait)
     }
 
     pub async fn wait_for_result(&self, request: ResultWaitRequest<'_>) -> Result<Option<ResultWait>, PostgresError> {
@@ -1472,7 +1613,11 @@ impl Store {
                 .bind(timeout_milliseconds)
                 .fetch_optional(&self.pool)
                 .await?;
-        row.map(ResultWait::try_from).transpose()
+        let wait = row.map(ResultWait::try_from).transpose()?;
+        if matches!(wait, Some(ResultWait::Ready(_))) {
+            self.wake_task_changes(request.task_id);
+        }
+        Ok(wait)
     }
 
     pub async fn task_result(&self, task_id: TaskId) -> Result<Option<TaskResult>, PostgresError> {

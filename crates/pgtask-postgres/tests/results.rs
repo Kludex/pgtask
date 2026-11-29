@@ -1,9 +1,13 @@
 use std::{str::FromStr, time::Duration};
 
 use pgtask_core::{
-    EnqueueRequest, HandlerVersion, QueueConfig, QueueName, StepName, Task, TaskId, TaskName, TaskState, WorkerId,
+    EnqueueRequest, HandlerVersion, QueueConfig, QueueName, SignalName, StepName, Task, TaskId, TaskName, TaskState,
+    WorkerId,
 };
-use pgtask_postgres::{PostgresError, ResultWait, ResultWaitRequest, SpawnRequest, Store, TaskResultWait};
+use pgtask_postgres::{
+    PostgresError, ResultWait, ResultWaitRequest, SignalWait, SignalWaitRequest, SpawnRequest, Store, TaskChanges,
+    TaskResultWait,
+};
 use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::time::timeout;
@@ -42,6 +46,108 @@ async fn spawn_child(store: &Store, parent: &Task, step_name: &str, request: &En
         .unwrap()
         .unwrap()
         .task_id
+}
+
+#[tokio::test]
+async fn task_changes_wake_on_checkpoints_and_after_reconnect() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let application_name = format!("task-changes-{}", Uuid::new_v4().simple());
+    let query_pool = PgPoolOptions::new().connect(&database_url).await.unwrap();
+    let listener_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            PgConnectOptions::from_str(&database_url)
+                .unwrap()
+                .application_name(&application_name),
+        )
+        .await
+        .unwrap();
+    let store = Store::from_pools(query_pool, listener_pool);
+    store.migrate().await.unwrap();
+    let suffix = Uuid::new_v4();
+    let queue_name = QueueName::new(format!("task-changes-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("task-changes-handler-{suffix}")).unwrap();
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+    let task_id = store.enqueue(&request).await.unwrap().task_id;
+    let mut changes = store.task_changes(task_id).await.unwrap();
+    let task = claim_one(&store, &queue_name, &task_name).await;
+    let lease_token = task.lease_token.unwrap();
+    let signal_name = SignalName::new("go").unwrap();
+
+    drain(&mut changes).await;
+    store
+        .commit_checkpoint(
+            task_id,
+            task.attempt,
+            lease_token,
+            &StepName::new("step").unwrap(),
+            0,
+            &json!(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+
+    drain(&mut changes).await;
+    spawn_child(&store, &task, "spawn", &request).await;
+    timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+
+    drain(&mut changes).await;
+    store.emit_signal(task_id, &signal_name, 0, &json!(true)).await.unwrap();
+    timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+
+    drain(&mut changes).await;
+    let wait = store
+        .wait_for_signal(SignalWaitRequest {
+            task_id,
+            attempt: task.attempt,
+            lease_token,
+            step_name: &StepName::new("wait").unwrap(),
+            occurrence: 0,
+            signal_name: &signal_name,
+            signal_occurrence: 0,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(wait, Some(SignalWait::Ready(_))));
+    timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+
+    drain(&mut changes).await;
+    let terminated: bool = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND query LIKE 'LISTEN%'",
+    )
+    .bind(&application_name)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(terminated);
+    timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+
+    // The same subscription keeps receiving wakeups after the reconnect.
+    drain(&mut changes).await;
+    store
+        .sleep_for(
+            task_id,
+            task.attempt,
+            lease_token,
+            &StepName::new("sleep").unwrap(),
+            0,
+            Duration::from_mins(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+}
+
+/// Consume wakeups from earlier writes so the next assertion sees only its own.
+async fn drain(changes: &mut TaskChanges) {
+    while timeout(Duration::from_millis(200), changes.wait()).await.is_ok() {}
 }
 
 #[tokio::test]

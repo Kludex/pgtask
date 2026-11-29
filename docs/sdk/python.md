@@ -108,6 +108,30 @@ asyncio.run(main())
 
 `TaskHandle.result` subscribes to the task's deterministic result channel before it reads task state. Completion cannot be lost between the subscription and the read. One Rust listener connection multiplexes all result waits. A timeout returns `None` without changing the task. The handle also exposes `inspect`, `signal`, and `cancel`.
 
+### Follow task progress
+
+`TaskHandle.changes()` subscribes, then yields a wakeup for the initial read. It yields again when the task records a
+checkpoint or reaches a terminal state. Use it to refresh application state, for example while serving progress to
+a browser. pgtask does not read the progress for you: read it from `pgtask.checkpoint_view` or your own tables.
+
+```python
+from contextlib import aclosing
+
+async with aclosing(handle.changes()) as changes:
+    async for _ in changes:
+        # Read your progress snapshot and send what changed.
+        result = await handle.inspect()
+        if result is None or result.completed_at is not None:
+            break
+```
+
+Wakeups carry no checkpoint data and may be batched or missed. Checkpoints that PostgreSQL records when a child
+finishes or a wait times out send no wakeup. The iterator also wakes after listener reconnects, notification buffer
+overruns, or 30 seconds without a notification, so these show up on the next refresh. If the listener cannot
+reconnect, the iterator keeps retrying and still wakes every 30 seconds. It shares the client's listener connection
+with result waits. Close the iterator when you no longer need updates. Workers without checkpoint notification
+support still provide terminal wakeups and periodic refreshes.
+
 The query and listener endpoints default to the same URL. Set `listener_url` when queries use a transaction-pooling proxy. The listener endpoint must support PostgreSQL sessions. `max_query_connections` defaults to 10. `max_listener_connections` defaults to 1 because the Rust engine multiplexes subscriptions.
 
 The client injects the active Python OpenTelemetry context into task headers. The worker restores that context around the Python handler. Database cancellation cancels the Python coroutine and runs its `finally` blocks.

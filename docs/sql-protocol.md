@@ -72,6 +72,25 @@ Pass only what you can actually run. Tasks you do not declare stay `pending` rat
 They apply only while that exact lease still owns the task. A stalled worker that wakes after its lease expired matches
 zero rows and cannot overwrite the worker that took over.
 
+## Checkpoint notifications
+
+When the Rust store records a checkpoint for a task, it batches the task ID and notifies the task's
+`pgtask_checkpoint_*` shard with the task UUID as the payload. This covers steps, durable sleeps, spawns, and signal
+or result waits that resolve while the task runs, and signals emitted to a task. The wakeups are sent in a separate
+transaction and may be coalesced or missed.
+
+Some checkpoints send no wakeup: those PostgreSQL records itself when a child finishes or a wait times out, and those
+written by direct SQL calls. Readers see them at the task's next wakeup or periodic refresh.
+
+The shard is `'pgtask_checkpoint_' || lpad(((hashtextextended(task_id::text, 0) & 63)::integer)::text, 2, '0')`, the
+same suffix as `pgtask.result_channel(task_id)`. An observer role can compute it without calling that producer
+function.
+
+On a direct or session-pooled connection, commit `LISTEN` on the shard before taking an initial snapshot from
+`pgtask.checkpoint_view`. On a notification for a task you are following, reread the snapshot. Refresh it
+periodically and after reconnecting, since PostgreSQL does not replay missed notifications. Notifications contain no
+checkpoint values. For task completion, use the separate result channel described below.
+
 ## Signals
 
 Signal identity is `(task_id, signal_name, occurrence)`. The first committed payload wins, and re-emitting the same

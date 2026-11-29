@@ -21,17 +21,17 @@ The symptom is not an error. It is a system that works, slowly, because every ta
 instead of the notification.
 
 So: point the listener at a direct PostgreSQL endpoint or a PgBouncer **session** pool. One listener connection
-multiplexes every channel a process needs - queue, scheduler, wait, and result.
+multiplexes every channel a process needs, including checkpoint and result notifications for task observers.
 
 ## Sharded notifications
 
-Ready and result notifications each use 64 deterministic channels.
+Ready, result, and checkpoint notifications each use 64 deterministic channels.
 
 A single global channel would wake every worker for every task, and each one would query, find nothing for itself, and
 go back to sleep. That cost grows with the product of workers and task rate.
 
-With shards, a queue runtime receives only its queue's payload, and a result waiter only its task's payload. Wake-ups
-stay proportional to relevant work.
+With shards, a listener receives notifications only for the shards it follows. pgtask filters the remaining
+notifications by queue or task ID before waking callers.
 
 They remain hints. Every wake-up is followed by a state read, and bounded reconciliation polling covers disconnects and
 missed notifications.
