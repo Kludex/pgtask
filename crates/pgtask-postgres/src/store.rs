@@ -223,7 +223,7 @@ impl TaskChanges {
     /// rereads state either way.
     pub async fn wait(&mut self) {
         let refresh = tokio::time::Instant::now() + TASK_CHANGES_REFRESH_INTERVAL;
-        loop {
+        while tokio::time::Instant::now() < refresh {
             if let Some(listener) = &mut self.listener {
                 // A disconnect falls through to resubscribe; the caller rereads after the reconnect.
                 if tokio::time::timeout_at(refresh, listener.recv_change()).await != Ok(false) {
@@ -238,11 +238,7 @@ impl TaskChanges {
                 }
                 Err(error) => warn!(%error, task_id = %self.task_id, "task change subscription failed"),
             }
-            if tokio::time::Instant::now() + TASK_CHANGES_RESUBSCRIBE_DELAY >= refresh {
-                tokio::time::sleep_until(refresh).await;
-                return;
-            }
-            tokio::time::sleep(TASK_CHANGES_RESUBSCRIBE_DELAY).await;
+            tokio::time::sleep_until(refresh.min(tokio::time::Instant::now() + TASK_CHANGES_RESUBSCRIBE_DELAY)).await;
         }
     }
 }

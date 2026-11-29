@@ -53,18 +53,7 @@ async fn task_changes_wake_on_checkpoints_and_after_reconnect() {
     let Some(database_url) = database_url() else {
         return;
     };
-    let application_name = format!("task-changes-{}", Uuid::new_v4().simple());
-    let query_pool = PgPoolOptions::new().connect(&database_url).await.unwrap();
-    let listener_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            PgConnectOptions::from_str(&database_url)
-                .unwrap()
-                .application_name(&application_name),
-        )
-        .await
-        .unwrap();
-    let store = Store::from_pools(query_pool, listener_pool);
+    let (store, role) = store_with_listener_role(&database_url).await;
     store.migrate().await.unwrap();
     let suffix = Uuid::new_v4();
     let queue_name = QueueName::new(format!("task-changes-{suffix}")).unwrap();
@@ -118,15 +107,7 @@ async fn task_changes_wake_on_checkpoints_and_after_reconnect() {
     timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
 
     drain(&mut changes).await;
-    let terminated: bool = sqlx::query_scalar(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND query LIKE 'LISTEN%'",
-    )
-    .bind(&application_name)
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert!(terminated);
-    timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+    refuse_listener_reconnects_once(&store, &role, &mut changes).await;
 
     // The same subscription keeps receiving wakeups after the reconnect.
     drain(&mut changes).await;
@@ -143,6 +124,55 @@ async fn task_changes_wake_on_checkpoints_and_after_reconnect() {
         .unwrap()
         .unwrap();
     timeout(Duration::from_secs(5), changes.wait()).await.unwrap();
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+        .execute(store.pool())
+        .await
+        .unwrap();
+}
+
+/// A store whose listener logs in as its own role, so a test can refuse its reconnects.
+async fn store_with_listener_role(database_url: &str) -> (Store, String) {
+    let role = format!("pgtask_task_changes_{}", Uuid::new_v4().simple());
+    let query_pool = PgPoolOptions::new().connect(database_url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {role} LOGIN PASSWORD 'task-changes'"
+    )))
+    .execute(&query_pool)
+    .await
+    .unwrap();
+    let listener_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(500))
+        .connect_with(
+            PgConnectOptions::from_str(database_url)
+                .unwrap()
+                .username(&role)
+                .password("task-changes"),
+        )
+        .await
+        .unwrap();
+    (Store::from_pools(query_pool, listener_pool), role)
+}
+
+/// Drop the listener connection and refuse reconnects until the subscription has failed once.
+async fn refuse_listener_reconnects_once(store: &Store, role: &str, changes: &mut TaskChanges) {
+    let connection_limit = |limit: i32| sqlx::AssertSqlSafe(format!("ALTER ROLE {role} CONNECTION LIMIT {limit}"));
+    sqlx::query(connection_limit(0)).execute(store.pool()).await.unwrap();
+    let terminated: bool =
+        sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1")
+            .bind(role)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(terminated);
+    let restore = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        sqlx::query(connection_limit(-1)).execute(store.pool()).await.unwrap();
+    };
+    timeout(Duration::from_secs(10), async { tokio::join!(changes.wait(), restore) })
+        .await
+        .unwrap();
 }
 
 /// Consume wakeups from earlier writes so the next assertion sees only its own.
