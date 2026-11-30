@@ -1445,6 +1445,22 @@ impl Store {
         row.map(Checkpoint::try_from).transpose()
     }
 
+    /// A task's checkpoints, oldest first. Unlike the protocol functions, this reads an observer view.
+    pub async fn task_checkpoints(&self, task_id: TaskId) -> Result<Vec<Checkpoint>, PostgresError> {
+        let rows: Vec<CheckpointRow> = sqlx::query_as(
+            r"
+            SELECT task_id, handler_version, step_name, occurrence, value, created_at
+            FROM pgtask.checkpoint_view
+            WHERE task_id = $1
+            ORDER BY created_at, step_name, occurrence
+            ",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(Checkpoint::try_from).collect()
+    }
+
     pub async fn commit_checkpoint(
         &self,
         task_id: TaskId,

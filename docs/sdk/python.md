@@ -110,27 +110,70 @@ asyncio.run(main())
 
 ### Follow task progress
 
-`TaskHandle.changes()` subscribes, then yields a wakeup for the initial read. It yields again when the task records a
-checkpoint or reaches a terminal state. Use it to refresh application state, for example while serving progress to
-a browser. pgtask does not read the progress for you: read it from `pgtask.checkpoint_view` or your own tables.
+`TaskHandle.watch()` yields the task's state and checkpoints each time they change:
 
 ```python
-from contextlib import aclosing
+from __future__ import annotations
 
-async with aclosing(handle.changes()) as changes:
-    async for _ in changes:
-        # Read your progress snapshot and send what changed.
-        result = await handle.inspect()
-        if result is None or result.completed_at is not None:
-            break
+import asyncio
+import os
+
+from pgtask import Client
+from worker import render
+
+
+async def main() -> None:
+    client = await Client.connect(os.environ["PGTASK_DATABASE_URL"])
+    task = await client.enqueue(render.request({"report_id": "report-123"}))
+    async for update in task.watch():
+        steps = [checkpoint.step_name for checkpoint in update.checkpoints]
+        print(update.state, steps)
+
+
+asyncio.run(main())
 ```
 
-Wakeups carry no checkpoint data and may be batched or missed. Checkpoints that PostgreSQL records when a child
-finishes or a wait times out send no wakeup. The iterator also wakes after listener reconnects, notification buffer
-overruns, or 30 seconds without a notification, so these show up on the next refresh. If the listener cannot
-reconnect, the iterator keeps retrying and still wakes every 30 seconds. It shares the client's listener connection
-with result waits. Close the iterator when you no longer need updates. Workers without checkpoint notification
-support still provide terminal wakeups and periodic refreshes.
+The first update is the task's current snapshot. Each later update differs from the one before it. The loop ends after
+the update in which the task has finished, so you write no stop condition. It ends at once when the task does not exist.
+
+A `TaskUpdate` carries the `state`, every `Checkpoint` recorded so far, oldest first, and the same `result`, `error`,
+and `completed_at` that `inspect` returns. A `Checkpoint` has a `step_name`, an `occurrence`, a `value`, and a
+`created_at`.
+
+Updates arrive without polling. A worker sends a notification after it records a checkpoint, and PostgreSQL sends one
+when the task finishes. `watch` subscribes before it reads the first snapshot, so a change cannot be lost in between.
+It shares the client's listener connection with result waits.
+
+Notifications are hints, so `watch` also rereads the task every 30 seconds and after the listener reconnects. That
+reread is how you see the changes that send no notification:
+
+- A task going from `pending` to `running`. You see it with the first checkpoint, or at the next reread.
+- A checkpoint PostgreSQL records itself, when a child finishes or a wait times out.
+- A checkpoint recorded by a worker older than this release.
+
+Every update reads all the checkpoints of the task. Keep checkpoint values small on tasks you watch.
+
+`watch` returns a plain async iterator, not an async generator. A timeout around `anext()` does not end it, so you can
+send a keep-alive while nothing changes:
+
+```python
+updates = task.watch()
+while True:
+    try:
+        update = await asyncio.wait_for(anext(updates), timeout=15)
+    except asyncio.TimeoutError:
+        print("still waiting")
+    except StopAsyncIteration:
+        break
+    else:
+        print(update.state)
+```
+
+!!! warning "The producer role alone cannot watch a task"
+
+    `watch` reads checkpoints from the `pgtask.checkpoint_view` observer view, which the producer role cannot read.
+    Connect with a role that is a member of both the producer and observer roles, or with the administrator or owner
+    role. Otherwise the first update raises `RuntimeError` with `permission denied for view checkpoint_view`.
 
 The query and listener endpoints default to the same URL. Set `listener_url` when queries use a transaction-pooling proxy. The listener endpoint must support PostgreSQL sessions. `max_query_connections` defaults to 10. `max_listener_connections` defaults to 1 because the Rust engine multiplexes subscriptions.
 

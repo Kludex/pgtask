@@ -209,6 +209,22 @@ impl PythonClient {
         })
     }
 
+    fn task_snapshot<'py>(&self, py: Python<'py>, task_id: &str) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let task_id = task_id.parse().map_err(value_error)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            // Read the result first. A finished task writes no more checkpoints, so a snapshot that
+            // reports the task as finished always carries all of them.
+            let Some(result) = store.task_result(task_id).await.map_err(runtime_error)? else {
+                return result_to_python(None);
+            };
+            let checkpoints = store.task_checkpoints(task_id).await.map_err(runtime_error)?;
+            let mut value = serde_json::to_value(result).map_err(runtime_error)?;
+            value["checkpoints"] = serde_json::to_value(checkpoints).map_err(runtime_error)?;
+            Python::attach(|py| pythonize(py, &value).map(Bound::unbind).map_err(value_error))
+        })
+    }
+
     fn task_changes<'py>(&self, py: Python<'py>, task_id: &str) -> PyResult<Bound<'py, PyAny>> {
         let store = self.store.clone();
         let task_id = task_id.parse().map_err(value_error)?;

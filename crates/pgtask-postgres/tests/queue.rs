@@ -2075,6 +2075,59 @@ async fn checkpoints_replay_the_first_fenced_value_and_enforce_size_limits() {
 }
 
 #[tokio::test]
+async fn task_checkpoints_lists_one_tasks_checkpoints_oldest_first() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let queue_name = QueueName::new(format!("checkpoint-list-{}", Uuid::new_v4())).unwrap();
+    let task_name = TaskName::new("checkpoint-list-task").unwrap();
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+    let task_id = store.enqueue(&request).await.unwrap().task_id;
+    let other_task_id = store.enqueue(&request).await.unwrap().task_id;
+    let claimed = store
+        .claim(
+            &queue_name,
+            WorkerId::new(),
+            &[(task_name, HandlerVersion::default())],
+            2,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.task_checkpoints(task_id).await.unwrap(), []);
+
+    let mut committed = Vec::new();
+    for (owner, step_name) in [
+        (task_id, "second-by-name"),
+        (other_task_id, "other"),
+        (task_id, "first-by-name"),
+    ] {
+        let task = claimed.iter().find(|task| task.id == owner).unwrap();
+        let checkpoint = store
+            .commit_checkpoint(
+                owner,
+                task.attempt,
+                task.lease_token.unwrap(),
+                &StepName::new(step_name).unwrap(),
+                0,
+                &json!(step_name),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        if owner == task_id {
+            committed.push(checkpoint);
+        }
+    }
+
+    assert_eq!(store.task_checkpoints(task_id).await.unwrap(), committed);
+}
+
+#[tokio::test]
 async fn runtime_roles_only_receive_their_protocol_capabilities() {
     let Some(database_url) = database_url() else {
         return;
