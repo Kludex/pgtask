@@ -5,6 +5,8 @@ Durable tasks and workflows that live entirely in PostgreSQL.
 You get a queue, a scheduler, and a durable workflow runtime out of a database you already run. There is no broker, no
 coordinator, and no extension to install. If your database is up, your queue is up.
 
+pgtask is supported as a [durable backend for Pydantic AI](https://pydantic.dev/docs/ai/harness/pgtask/).
+
 ## Install
 
 | Language or tool | Install |
