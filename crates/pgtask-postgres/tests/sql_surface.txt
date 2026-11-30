@@ -169,6 +169,9 @@ function storage_protocol_version() -> integer IMMUTABLE SECURITY DEFINER SET se
 function suspend_task(p_task_id uuid, p_attempt integer, p_lease_token uuid, p_step_name text, p_occurrence integer, p_wake_at timestamp with time zone, p_delay_milliseconds bigint) -> timestamp with time zone VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
 
+function task_checkpoints(p_task_id uuid) -> SETOF pgtask.checkpoints STABLE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: pgtask_surface_administrator=X/{owner}, pgtask_surface_producer=X/{owner}, {owner}=X/{owner}
+
 function task_result(p_task_id uuid) -> TABLE(state text, result jsonb, error jsonb, completed_at timestamp with time zone) STABLE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_administrator=X/{owner}, pgtask_surface_producer=X/{owner}, {owner}=X/{owner}
 

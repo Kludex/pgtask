@@ -86,8 +86,8 @@ The shard is `'pgtask_checkpoint_' || lpad(((hashtextextended(task_id::text, 0) 
 same suffix as `pgtask.result_channel(task_id)`. An observer role can compute it without calling that producer
 function.
 
-On a direct or session-pooled connection, commit `LISTEN` on the shard before taking an initial snapshot from
-`pgtask.checkpoint_view`. On a notification for a task you are following, reread the snapshot. Refresh it
+On a direct or session-pooled connection, commit `LISTEN` on the shard before taking an initial snapshot with
+`pgtask.task_checkpoints`, or from `pgtask.checkpoint_view` as an observer. On a notification for a task you are following, reread the snapshot. Refresh it
 periodically and after reconnecting, since PostgreSQL does not replay missed notifications. Notifications contain no
 checkpoint values. For task completion, use the separate result channel described below.
 
@@ -100,7 +100,8 @@ Emitting before or after the waiter registers gives the same result - there is n
 
 ## Results
 
-`pgtask.task_result` returns state, result, error, and completion time for a task ID.
+`pgtask.task_result` returns state, result, error, and completion time for a task ID. `pgtask.task_checkpoints` returns
+the checkpoints of a task ID, oldest first. A producer can call both, so it can follow a task without the observer role.
 
 To wait rather than poll: resolve the task's deterministic `pgtask_result_*` shard, subscribe, **then** read the
 function. Subscribing first is what closes the race where the task finishes between your read and your subscribe. Every

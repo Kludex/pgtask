@@ -119,6 +119,20 @@ async fn assert_worker_protocol_grants(connection: &mut PgConnection, queue_name
     );
 }
 
+async fn assert_producer_reads_checkpoints_by_task_only(producer: &mut PgConnection, task_id: Uuid) {
+    let checkpoints: i64 = sqlx::query_scalar("SELECT count(*) FROM pgtask.task_checkpoints($1)")
+        .bind(task_id)
+        .fetch_one(&mut *producer)
+        .await
+        .unwrap();
+    assert_eq!(checkpoints, 0);
+    let error = sqlx::query("SELECT count(*) FROM pgtask.checkpoint_view")
+        .execute(&mut *producer)
+        .await
+        .unwrap_err();
+    assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("42501"));
+}
+
 async fn can_execute(connection: &mut PgConnection, function: &str) -> bool {
     sqlx::query_scalar("SELECT has_function_privilege(current_user, $1, 'EXECUTE')")
         .bind(function)
@@ -2160,6 +2174,7 @@ async fn runtime_roles_only_receive_their_protocol_capabilities() {
         .await
         .unwrap();
     assert!(result_channel.starts_with("pgtask_result_"));
+    assert_producer_reads_checkpoints_by_task_only(&mut producer, task_id).await;
     let error = sqlx::query("SELECT count(*) FROM pgtask.tasks")
         .execute(&mut *producer)
         .await
@@ -2174,6 +2189,7 @@ async fn runtime_roles_only_receive_their_protocol_capabilities() {
         .await
         .unwrap();
     assert_worker_protocol_grants(&mut worker, &queue_name).await;
+    assert!(!can_execute(&mut worker, "pgtask.task_checkpoints(uuid)").await);
     let claimed_id: Uuid = sqlx::query_scalar(
         "SELECT id FROM pgtask.claim($1, gen_random_uuid(), ARRAY['role-task'], ARRAY[1], 1, 30000)",
     )

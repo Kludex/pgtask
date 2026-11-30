@@ -169,11 +169,10 @@ while True:
         print(update.state)
 ```
 
-!!! warning "The producer role alone cannot watch a task"
+!!! note "Apply migration `0016` before you watch"
 
-    `watch` reads checkpoints from the `pgtask.checkpoint_view` observer view, which the producer role cannot read.
-    Connect with a role that is a member of both the producer and observer roles, or with the administrator or owner
-    role. Otherwise the first update raises `RuntimeError` with `permission denied for view checkpoint_view`.
+    `watch` reads checkpoints with `pgtask.task_checkpoints`, which migration `0016` adds and grants to the producer
+    role. On an older schema the first update raises `RuntimeError`, because the function does not exist yet.
 
 The query and listener endpoints default to the same URL. Set `listener_url` when queries use a transaction-pooling proxy. The listener endpoint must support PostgreSQL sessions. `max_query_connections` defaults to 10. `max_listener_connections` defaults to 1 because the Rust engine multiplexes subscriptions.
 
