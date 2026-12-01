@@ -15,7 +15,7 @@ Use one login per capability:
 | Role | Capability |
 | --- | --- |
 | Owner | Apply migrations and configure grants |
-| Producer | Enqueue tasks, emit signals, and inspect task results |
+| Producer | Enqueue tasks, emit signals, and inspect task results and checkpoints |
 | Worker | Claim and transition tasks, renew leases, and run durable primitives |
 | Observer | Read only the observer views |
 | Administrator | Read observer views and invoke administrative operations |

@@ -108,6 +108,72 @@ asyncio.run(main())
 
 `TaskHandle.result` subscribes to the task's deterministic result channel before it reads task state. Completion cannot be lost between the subscription and the read. One Rust listener connection multiplexes all result waits. A timeout returns `None` without changing the task. The handle also exposes `inspect`, `signal`, and `cancel`.
 
+### Follow task progress
+
+`TaskHandle.watch()` yields the task's state and checkpoints each time they change:
+
+```python
+from __future__ import annotations
+
+import asyncio
+import os
+
+from pgtask import Client
+from worker import render
+
+
+async def main() -> None:
+    client = await Client.connect(os.environ["PGTASK_DATABASE_URL"])
+    task = await client.enqueue(render.request({"report_id": "report-123"}))
+    async for update in task.watch():
+        steps = [checkpoint.step_name for checkpoint in update.checkpoints]
+        print(update.state, steps)
+
+
+asyncio.run(main())
+```
+
+The first update is the task's current snapshot. Each later update differs from the one before it. The loop ends after
+the update in which the task has finished, so you write no stop condition. It ends at once when the task does not exist.
+
+A `TaskUpdate` carries the `state`, every `Checkpoint` recorded so far, oldest first, and the same `result`, `error`,
+and `completed_at` that `inspect` returns. A `Checkpoint` has a `step_name`, an `occurrence`, a `value`, and a
+`created_at`.
+
+Updates arrive without polling. A worker sends a notification after it records a checkpoint, and PostgreSQL sends one
+when the task finishes. `watch` subscribes before it reads the first snapshot, so a change cannot be lost in between.
+It shares the client's listener connection with result waits.
+
+Notifications are hints, so `watch` also rereads the task every 30 seconds and after the listener reconnects. That
+reread is how you see the changes that send no notification:
+
+- A task going from `pending` to `running`. You see it with the first checkpoint, or at the next reread.
+- A checkpoint PostgreSQL records itself, when a child finishes or a wait times out.
+- A checkpoint recorded by a worker older than this release.
+
+Every update reads all the checkpoints of the task. Keep checkpoint values small on tasks you watch.
+
+`watch` returns a plain async iterator, not an async generator. A timeout around `anext()` does not end it, so you can
+send a keep-alive while nothing changes:
+
+```python
+updates = task.watch()
+while True:
+    try:
+        update = await asyncio.wait_for(anext(updates), timeout=15)
+    except asyncio.TimeoutError:
+        print("still waiting")
+    except StopAsyncIteration:
+        break
+    else:
+        print(update.state)
+```
+
+!!! note "Apply migration `0016` before you watch"
+
+    `watch` reads checkpoints with `pgtask.task_checkpoints`, which migration `0016` adds and grants to the producer
+    role. On an older schema the first update raises `RuntimeError`, because the function does not exist yet.
+
 The query and listener endpoints default to the same URL. Set `listener_url` when queries use a transaction-pooling proxy. The listener endpoint must support PostgreSQL sessions. `max_query_connections` defaults to 10. `max_listener_connections` defaults to 1 because the Rust engine multiplexes subscriptions.
 
 The client injects the active Python OpenTelemetry context into task headers. The worker restores that context around the Python handler. Database cancellation cancels the Python coroutine and runs its `finally` blocks.

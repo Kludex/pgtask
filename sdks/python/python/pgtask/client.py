@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -150,6 +150,45 @@ class TaskResult(Generic[ResultT]):
 
 
 @dataclass(frozen=True)
+class Checkpoint:
+    step_name: str
+    occurrence: int
+    value: JSONValue
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class TaskUpdate(Generic[ResultT]):
+    state: TaskState
+    checkpoints: list[Checkpoint]
+    """Every checkpoint the task has recorded so far, oldest first."""
+    result: ResultT | None
+    error: JSONValue
+    completed_at: datetime | None
+
+    @classmethod
+    def from_native(cls, value: dict[str, Any]) -> TaskUpdate[ResultT]:
+        completed_at = value["completed_at"]
+        return cls(
+            state=cast(TaskState, value["state"]),
+            checkpoints=[
+                Checkpoint(
+                    step_name=str(checkpoint["step_name"]),
+                    occurrence=int(checkpoint["occurrence"]),
+                    value=cast(JSONValue, checkpoint["value"]),
+                    created_at=datetime.fromisoformat(checkpoint["created_at"].replace("Z", "+00:00")),
+                )
+                for checkpoint in value["checkpoints"]
+            ],
+            result=cast(ResultT | None, value["result"]),
+            error=value["error"],
+            completed_at=datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
+            if completed_at is not None
+            else None,
+        )
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     parent_task_id: str | None
@@ -255,6 +294,14 @@ class TaskHandle(Generic[ResultT]):
     async def result(self, timeout: float | None = None) -> TaskResult[ResultT] | None:
         return await self._client.wait_result(self.id, timeout)
 
+    def watch(self) -> AsyncIterator[TaskUpdate[ResultT]]:
+        """Iterate over the task's state and checkpoints, starting with the current ones.
+
+        Each later update differs from the one before it. The iteration ends after the update in which the
+        task has finished, or at once when the task does not exist.
+        """
+        return self._client.watch_task(self.id)
+
     async def signal(self, name: str, value: JSONValue, occurrence: int = 0) -> JSONValue:
         return await self._client.emit_signal(self.id, name, value, occurrence)
 
@@ -308,6 +355,9 @@ class Client:
     async def wait_result(self, task_id: str, timeout: float | None = None) -> TaskResult[Any] | None:
         result = await self._native.wait_result(task_id, timeout)
         return TaskResult.from_native(result) if result is not None else None
+
+    def watch_task(self, task_id: str) -> AsyncIterator[TaskUpdate[Any]]:
+        return _TaskUpdates(self._native, task_id)
 
     async def emit_signal(self, task_id: str, name: str, value: JSONValue, occurrence: int = 0) -> JSONValue:
         return cast(JSONValue, await self._native.emit_signal(task_id, name, occurrence, value))
@@ -458,3 +508,39 @@ class Worker:
 
     def shutdown(self) -> None:
         self._native.shutdown()
+
+
+class _TaskUpdates(Generic[ResultT]):
+    """A class rather than an async generator, so a timeout around `anext()` does not end the iteration."""
+
+    def __init__(self, native: _native.Client, task_id: str) -> None:
+        self._native = native
+        self._task_id = task_id
+        self._changes: _native.TaskChanges | None = None
+        self._last: TaskUpdate[ResultT] | None = None
+        self._stale = True
+        self._finished = False
+
+    def __aiter__(self) -> _TaskUpdates[ResultT]:
+        return self
+
+    async def __anext__(self) -> TaskUpdate[ResultT]:
+        if self._changes is None:
+            # Subscribe before the first read, so no change is lost in between.
+            self._changes = await self._native.task_changes(self._task_id)
+        while not self._finished:
+            if not self._stale:
+                # Set before waiting: a cancelled wait may have consumed a wakeup.
+                self._stale = True
+                await self._changes.wait()
+            value = await self._native.task_snapshot(self._task_id)
+            self._stale = False
+            if value is None:
+                self._finished = True
+                break
+            update: TaskUpdate[ResultT] = TaskUpdate.from_native(value)
+            self._finished = update.completed_at is not None
+            if update != self._last:
+                self._last = update
+                return update
+        raise StopAsyncIteration

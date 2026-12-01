@@ -21,7 +21,7 @@ Column names, index choices, and normalisation can change in a release; the func
 | Role | Can do |
 | --- | --- |
 | Owner | Everything; owns the schema and applies migrations |
-| Producer | Enqueue, emit signals, read a task result |
+| Producer | Enqueue, emit signals, read a task's result and checkpoints |
 | Worker | Claim, renew, complete, fail, checkpoint, spawn children, register itself |
 | Observer | Read the observer views. Nothing else |
 | Administrator | Observer reads, plus audited cancel, retry, and schedule control |

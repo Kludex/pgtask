@@ -3,6 +3,7 @@ from __future__ import annotations
 from pgtask._native import NonRetryableError, TaskSuspended
 from pgtask.client import (
     BatchTransactionConnection,
+    Checkpoint,
     Client,
     EnqueueRequest,
     JSONValue,
@@ -13,6 +14,7 @@ from pgtask.client import (
     TaskRegistry,
     TaskResult,
     TaskState,
+    TaskUpdate,
     TransactionConnection,
     Worker,
     get_current_task,
@@ -20,6 +22,7 @@ from pgtask.client import (
 
 __all__ = [
     "BatchTransactionConnection",
+    "Checkpoint",
     "Client",
     "EnqueueRequest",
     "JSONValue",
@@ -32,6 +35,7 @@ __all__ = [
     "TaskResult",
     "TaskState",
     "TaskSuspended",
+    "TaskUpdate",
     "TransactionConnection",
     "Worker",
     "get_current_task",

@@ -28,6 +28,7 @@ from pgtask import (
     JSONValue,
     Task,
     TaskRegistry,
+    TaskUpdate,
     TransactionConnection,
     Worker,
 )
@@ -42,6 +43,7 @@ def anyio_backend() -> str:
 def test_public_python_contract() -> None:
     assert pgtask.__all__ == [
         "BatchTransactionConnection",
+        "Checkpoint",
         "Client",
         "EnqueueRequest",
         "JSONValue",
@@ -54,6 +56,7 @@ def test_public_python_contract() -> None:
         "TaskResult",
         "TaskState",
         "TaskSuspended",
+        "TaskUpdate",
         "TransactionConnection",
         "Worker",
         "get_current_task",
@@ -140,6 +143,95 @@ async def test_python_worker_executes_a_registered_async_handler() -> None:
     await running
 
 
+@pytest.mark.anyio
+async def test_watch_yields_each_update_until_the_task_finishes() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-watch-{os.urandom(8).hex()}")
+    continue_to_full = asyncio.Event()
+    finish = asyncio.Event()
+
+    @registry.task("python.progress")
+    async def progress(task: Task, payload: int) -> int:
+        async def half() -> int:
+            return payload // 2
+
+        async def full() -> int:
+            return payload
+
+        await task.step("half", half)
+        await continue_to_full.wait()
+        await task.step("full", full)
+        await finish.wait()
+        return payload
+
+    handle = await client.enqueue(progress.request(50))
+    worker = Worker(database_url, registry)
+    updates = handle.watch()
+
+    pending = await anext(updates)
+    assert pending == TaskUpdate(state="pending", checkpoints=[], result=None, error=None, completed_at=None)
+
+    running = asyncio.create_task(worker.run())
+    try:
+        # Every update must arrive on its notification, well before the 30 second refresh.
+        halfway = await asyncio.wait_for(anext(updates), timeout=5)
+        assert halfway.state == "running"
+        assert [(step.step_name, step.occurrence, step.value) for step in halfway.checkpoints] == [("half", 0, 25)]
+        assert halfway.checkpoints[0].created_at <= datetime.now(timezone.utc)
+
+        continue_to_full.set()
+        complete = await asyncio.wait_for(anext(updates), timeout=5)
+        assert complete.state == "running"
+        assert complete.checkpoints[0] == halfway.checkpoints[0]
+        assert [(step.step_name, step.occurrence, step.value) for step in complete.checkpoints[1:]] == [("full", 0, 50)]
+
+        finish.set()
+        finished = await asyncio.wait_for(anext(updates), timeout=5)
+        assert finished.state == "succeeded"
+        assert finished.checkpoints == complete.checkpoints
+        assert finished.result == 50
+        assert finished.error is None
+        assert finished.completed_at is not None
+
+        with pytest.raises(StopAsyncIteration):
+            await anext(updates)
+    finally:
+        continue_to_full.set()
+        finish.set()
+        worker.shutdown()
+        await running
+
+
+@pytest.mark.anyio
+async def test_watch_survives_a_timeout_and_skips_wakeups_that_change_nothing() -> None:
+    client = await Client.connect(os.environ["PGTASK_DATABASE_URL"])
+    request: EnqueueRequest[JSONValue] = EnqueueRequest(
+        "python.unclaimed", {}, queue_name=f"python-watch-{os.urandom(8).hex()}"
+    )
+    handle = await client.enqueue(request)
+    updates = handle.watch()
+    assert (await anext(updates)).state == "pending"
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(anext(updates), timeout=0.2)
+
+    # A signal wakes the watcher, but nobody runs the task, so its state and checkpoints stay the same.
+    waiting = asyncio.ensure_future(anext(updates))
+    await handle.signal("ignored", {})
+    await asyncio.sleep(0.5)
+    assert not waiting.done()
+
+    assert await handle.cancel()
+    cancelled = await asyncio.wait_for(waiting, timeout=5)
+    assert cancelled.state == "cancelled"
+    assert cancelled.checkpoints == []
+    assert cancelled.completed_at is not None
+    with pytest.raises(StopAsyncIteration):
+        await anext(updates)
+
+
 async def wait_for_claim_batches(
     connection: AsyncConnection[Any], task_ids: list[str], expected_claimed: int
 ) -> list[int]:
@@ -219,7 +311,9 @@ async def test_client_timeout_absence_signal_and_transactional_rollback() -> Non
     batched = await client.enqueue_many(batch_requests)
     assert [handle.id for handle in batched] == [handle.id for handle in expected_batch]
     assert await task.result(timeout=0.001) is None
-    assert await client.task("00000000-0000-0000-0000-000000000000").inspect() is None
+    absent = client.task("00000000-0000-0000-0000-000000000000")
+    assert await absent.inspect() is None
+    assert [update async for update in absent.watch()] == []
     assert await task.signal("approval", {"approved": True}) == {"approved": True}
 
     connection = await AsyncConnection.connect(database_url)
