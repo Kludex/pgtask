@@ -7,7 +7,7 @@ use std::{
 
 use pgtask_core::{
     EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal, QueueConfig, QueueName, RetryPolicy,
-    STORAGE_PROTOCOL_RANGE, STORAGE_PROTOCOL_VERSION, StepName, TaskName, TaskState, WorkerId,
+    STORAGE_PROTOCOL_RANGE, STORAGE_PROTOCOL_VERSION, StepName, TaskId, TaskName, TaskState, WorkerId,
 };
 use pgtask_postgres::{PostgresError, Store, StoreConfig, TaskCompletion, TaskFailure};
 use serde_json::json;
@@ -1995,6 +1995,35 @@ async fn committed_completion_and_recovery_survive_client_restarts() {
         store.get_task(recovered_id).await.unwrap().unwrap().state,
         TaskState::Pending
     );
+}
+
+#[tokio::test]
+async fn a_run_at_beyond_the_year_9999_reads_back() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let queue_name = QueueName::new(format!("far-future-{}", Uuid::new_v4())).unwrap();
+    let mut request = EnqueueRequest::new(TaskName::new("far-future").unwrap(), json!({}));
+    request.queue_name = queue_name.clone();
+    // A producer that passes milliseconds where seconds belong lands tens of thousands of years out.
+    let run_at = time::macros::datetime!(+58000-01-01 0:00 UTC);
+    request.run_at = Some(run_at);
+    let task_id = store.enqueue(&request).await.unwrap().task_id;
+    assert_eq!(store.get_task(task_id).await.unwrap().unwrap().run_at, run_at);
+
+    // Only SQL can write `infinity`, and reading it back must not fail either.
+    let task_id: Uuid =
+        sqlx::query_scalar("SELECT task_id FROM pgtask.enqueue('far-future', '{}'::jsonb, $1, 1, 'infinity')")
+            .bind(queue_name.as_str())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let task = store.get_task(TaskId::from_uuid(task_id)).await.unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Pending);
+    assert!(task.run_at > run_at);
 }
 
 #[tokio::test]
