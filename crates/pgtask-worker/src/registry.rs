@@ -291,7 +291,13 @@ impl TaskContext {
                 task: request,
             })
             .await
-            .map_err(|error| HandlerError::checkpoint("child_spawn_error", error.to_string()))?
+            .map_err(|error| {
+                if error.is_rejected_value() {
+                    HandlerError::failure("child_spawn_rejected", error.to_string(), false)
+                } else {
+                    HandlerError::checkpoint("child_spawn_error", error.to_string())
+                }
+            })?
             .map(|result| result.task_id)
             .ok_or_else(|| HandlerError::checkpoint("lease_lost", "task lease is no longer active"))
     }
