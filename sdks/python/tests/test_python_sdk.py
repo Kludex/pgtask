@@ -789,6 +789,44 @@ async def test_step_value_over_the_checkpoint_limit_fails_the_task_without_runni
 
 
 @pytest.mark.anyio
+async def test_spawn_of_a_child_postgres_rejects_fails_the_parent_without_running_it_again() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    registry = TaskRegistry(f"python-spawn-size-{os.urandom(8).hex()}")
+    parent_runs = 0
+    raised: list[str] = []
+
+    @registry.task("spawn.parent", retry_delay=0.001)
+    async def parent(task: Task, payload: None) -> str:
+        nonlocal parent_runs
+        parent_runs += 1
+        # One byte over the 1 MiB payload limit, counting the two quotes of the JSON string.
+        child: EnqueueRequest[JSONValue] = EnqueueRequest(
+            "spawn.child", "x" * 1_048_575, queue_name=registry.queue_name
+        )
+        try:
+            return await task.spawn("spawn", child)
+        except pgtask.NonRetryableError as error:
+            raised.append(str(error))
+            raise
+
+    handle = await client.enqueue(parent.request(None))
+    worker = Worker(database_url, registry)
+    running = asyncio.create_task(worker.run())
+    outcome = await handle.result(timeout=10)
+    worker.shutdown()
+    await running
+
+    assert outcome is not None
+    assert outcome.state == "failed"
+    error = cast(dict[str, JSONValue], outcome.error)
+    assert (error["type"], error["retryable"]) == ("handler_error", False)
+    assert error["message"] == f"NonRetryableError: {raised[0]}"
+    assert "tasks_payload_size_check" in raised[0]
+    assert parent_runs == 1
+
+
+@pytest.mark.anyio
 async def test_python_handler_receives_trace_context_and_cancellation() -> None:
     database_url = os.environ["PGTASK_DATABASE_URL"]
     client = await Client.connect(database_url)

@@ -104,6 +104,22 @@ impl PostgresError {
         self.database_code()
             .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
     }
+
+    /// Whether PostgreSQL refused a value on its own merits: a data exception (SQLSTATE class 22), or a row
+    /// that broke a table's `CHECK` constraint. Narrower than [`Self::is_rejected_value`]: a unique or foreign
+    /// key violation, and a check violation that a function raises, depend on other rows.
+    pub fn is_invalid_value(&self) -> bool {
+        let Self::Database(error) = self else {
+            return false;
+        };
+        error
+            .as_database_error()
+            .is_some_and(|error| match error.code().as_deref() {
+                Some("23514") => error.constraint().is_some(),
+                Some(code) => code.starts_with("22"),
+                None => false,
+            })
+    }
 }
 
 #[derive(Clone)]
