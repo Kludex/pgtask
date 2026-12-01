@@ -53,8 +53,8 @@ impl HandlerError {
             error: json!({
                 "type": "checkpoint_too_large",
                 "message": format!(
-                    "the value of step `{step_name}` is {bytes} bytes, over the {CHECKPOINT_LIMIT_BYTES} byte \
-                     checkpoint limit"
+                    "the value of step `{step_name}` occurrence {occurrence} is {bytes} bytes, over the \
+                     {CHECKPOINT_LIMIT_BYTES} byte checkpoint limit"
                 ),
                 "step_name": step_name.as_str(),
                 "occurrence": occurrence,

@@ -308,9 +308,11 @@ async fn a_checkpoint_postgres_cannot_store_fails_the_task_without_repeating_the
     store.migrate().await.unwrap();
 
     for (name, value) in [
-        ("fitting-checkpoint", "x".repeat(1_048_574)),
-        ("big-checkpoint", "x".repeat(1_100_000)),
-        ("nul-checkpoint", "a\u{0}b".to_owned()),
+        ("fitting-checkpoint", json!("x".repeat(1_048_574))),
+        // PostgreSQL prints `-0.0` as `0.0`, so this value is exactly at the limit.
+        ("negative-zero-checkpoint", json!([-0.0, "x".repeat(1_048_567)])),
+        ("big-checkpoint", json!("x".repeat(1_100_000))),
+        ("nul-checkpoint", json!("a\u{0}b")),
     ] {
         let step_runs = Arc::new(AtomicUsize::new(0));
         let mut registry = HandlerRegistry::new();
@@ -329,7 +331,7 @@ async fn a_checkpoint_postgres_cannot_store_fails_the_task_without_repeating_the
                         context
                             .step(&StepName::new("fetch").unwrap(), 0, || async move {
                                 step_runs.fetch_add(1, Ordering::SeqCst);
-                                Ok(json!(value))
+                                Ok(value)
                             })
                             .await?;
                         Ok(json!("done"))
@@ -346,7 +348,7 @@ async fn a_checkpoint_postgres_cannot_store_fails_the_task_without_repeating_the
         let (task, step_runs) = &finished[name];
         assert_eq!(*step_runs, 1, "{name} ran its step once");
         match name {
-            "fitting-checkpoint" => {
+            "fitting-checkpoint" | "negative-zero-checkpoint" => {
                 assert_eq!((task.state, task.failed_attempts), (TaskState::Succeeded, 0));
                 assert_eq!(task.result, Some(json!("done")));
             }
@@ -356,7 +358,7 @@ async fn a_checkpoint_postgres_cannot_store_fails_the_task_without_repeating_the
                     task.error,
                     Some(json!({
                         "type": "checkpoint_too_large",
-                        "message": "the value of step `fetch` is 1100002 bytes, over the 1048576 byte checkpoint limit",
+                        "message": "the value of step `fetch` occurrence 0 is 1100002 bytes, over the 1048576 byte checkpoint limit",
                         "step_name": "fetch",
                         "occurrence": 0,
                         "bytes": 1_100_002,

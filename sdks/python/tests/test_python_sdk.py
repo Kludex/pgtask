@@ -773,7 +773,7 @@ async def test_step_value_over_the_checkpoint_limit_fails_the_task_without_runni
     worker.shutdown()
     await running
 
-    message = "the value of step `fetch` is 1048577 bytes, over the 1048576 byte checkpoint limit"
+    message = "the value of step `fetch` occurrence 0 is 1048577 bytes, over the 1048576 byte checkpoint limit"
     assert outcomes[0] is not None
     assert (outcomes[0].state, outcomes[0].result) == ("succeeded", "done")
     assert outcomes[1] is not None

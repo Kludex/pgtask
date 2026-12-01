@@ -189,7 +189,11 @@ fn jsonb_string_len(text: &str) -> usize {
 }
 
 /// `numeric_out` never prints an exponent: `1e21` prints 22 digits and `1.5e-7` prints `0.00000015`.
+/// `numeric` has no negative zero either, so `-0.0`, the one way `serde_json` prints it, becomes `0.0`.
 fn numeric_text_len(rendered: &str) -> usize {
+    if rendered == "-0.0" {
+        return "0.0".len();
+    }
     let Some((mantissa, exponent)) = rendered.split_once(['e', 'E']) else {
         return rendered.len();
     };
@@ -227,6 +231,7 @@ mod tests {
         assert_eq!(numeric_text_len("1.5e-7"), "0.00000015".len());
         assert_eq!(numeric_text_len("-2.5e3"), "-2500".len());
         assert_eq!(numeric_text_len("12.25"), 5);
+        assert_eq!(jsonb_text_len(&json!([-0.0, -0.5])), "[0.0, -0.5]".len());
     }
 
     #[test]
