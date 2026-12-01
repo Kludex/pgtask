@@ -10,7 +10,8 @@ use serde_json::{Map, Value, json};
 pub(crate) const RESULT_LIMIT_BYTES: usize = 1_048_576;
 /// `tasks_error_size_check` and `attempts_error_size_check`: `octet_length(error::text) <= 262144`.
 pub(crate) const ERROR_LIMIT_BYTES: usize = 262_144;
-/// `checkpoints_value_check`: `octet_length(value::text) <= 1048576`.
+/// The limit `pgtask.commit_checkpoint` puts on a step value. `checkpoints_value_check` allows 1 KiB more,
+/// which is room for the wrapper PostgreSQL puts around a child result or signal it checkpoints.
 pub(crate) const CHECKPOINT_LIMIT_BYTES: usize = 1_048_576;
 
 /// What `jsonb` cannot store in place of a NUL character.

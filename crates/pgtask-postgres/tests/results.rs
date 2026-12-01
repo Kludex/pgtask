@@ -328,6 +328,64 @@ async fn result_wait_replays_a_result_completed_before_registration() {
 }
 
 #[tokio::test]
+async fn a_child_result_at_the_size_limit_reaches_its_parent_in_either_order() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    // The two quotes of the JSON string count towards the 1 MiB result limit.
+    let result = json!("x".repeat(1_048_574));
+    let delivered = json!({"state": "succeeded", "result": result, "error": null});
+    let step_name = StepName::new("wait-for-child").unwrap();
+
+    for child_finishes_first in [true, false] {
+        let suffix = Uuid::new_v4();
+        let queue_name = QueueName::new(format!("result-limit-{suffix}")).unwrap();
+        let parent_name = TaskName::new(format!("result-limit-parent-{suffix}")).unwrap();
+        let child_name = TaskName::new(format!("result-limit-child-{suffix}")).unwrap();
+        let mut parent_request = EnqueueRequest::new(parent_name.clone(), json!({}));
+        parent_request.queue_name = queue_name.clone();
+        let mut child_request = EnqueueRequest::new(child_name.clone(), json!({}));
+        child_request.queue_name = queue_name.clone();
+        store.enqueue(&parent_request).await.unwrap();
+        let parent = claim_one(&store, &queue_name, &parent_name).await;
+        let child_id = spawn_child(&store, &parent, "spawn-child", &child_request).await;
+        let child = claim_one(&store, &queue_name, &child_name).await;
+        let wait = || {
+            store.wait_for_result(ResultWaitRequest {
+                task_id: parent.id,
+                attempt: parent.attempt,
+                lease_token: parent.lease_token.unwrap(),
+                step_name: &step_name,
+                occurrence: 0,
+                result_task_id: child_id,
+                timeout: None,
+            })
+        };
+        let complete = || store.complete(child.id, child.attempt, child.lease_token.unwrap(), Some(&result));
+
+        if child_finishes_first {
+            complete().await.unwrap();
+            assert_eq!(wait().await.unwrap(), Some(ResultWait::Ready(delivered.clone())));
+        } else {
+            assert_eq!(wait().await.unwrap(), Some(ResultWait::Waiting));
+            complete().await.unwrap();
+            let checkpoint = store
+                .get_checkpoint(parent.id, parent.handler_version, &step_name, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(checkpoint.value, delivered);
+        }
+        assert_eq!(
+            store.get_task(child_id).await.unwrap().unwrap().state,
+            TaskState::Succeeded
+        );
+    }
+}
+
+#[tokio::test]
 async fn result_completion_resumes_a_registered_wait() {
     let Some(database_url) = database_url() else {
         return;
