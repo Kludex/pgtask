@@ -1,8 +1,8 @@
 //! Keeps handler outcomes inside what `pgtask.tasks` accepts, so one bad value cannot fail a write.
 //!
-//! The limits mirror `tasks_result_size_check` and `tasks_error_size_check`, which measure
-//! `octet_length(value::text)`: the size of the value as PostgreSQL prints `jsonb`, not as
-//! `serde_json` prints it. `jsonb` also rejects `\u0000`, which `serde_json` accepts.
+//! The limits mirror `tasks_result_size_check`, `tasks_error_size_check` and `checkpoints_value_check`,
+//! which measure `octet_length(value::text)`: the size of the value as PostgreSQL prints `jsonb`, not
+//! as `serde_json` prints it. `jsonb` also rejects `\u0000`, which `serde_json` accepts.
 
 use serde_json::{Map, Value, json};
 
@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 pub(crate) const RESULT_LIMIT_BYTES: usize = 1_048_576;
 /// `tasks_error_size_check` and `attempts_error_size_check`: `octet_length(error::text) <= 262144`.
 pub(crate) const ERROR_LIMIT_BYTES: usize = 262_144;
+/// `checkpoints_value_check`: `octet_length(value::text) <= 1048576`.
+pub(crate) const CHECKPOINT_LIMIT_BYTES: usize = 1_048_576;
 
 /// What `jsonb` cannot store in place of a NUL character.
 const NUL_REPLACEMENT: &str = "\\u0000";

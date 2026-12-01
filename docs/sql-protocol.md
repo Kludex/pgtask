@@ -130,9 +130,14 @@ The Rust and Python workers check handler outcomes before writing them:
 - `\u0000` in a result or error string, or in an object key, is written as the six characters `\u0000`.
 - A result over the limit fails the task without a retry, with `{"type": "result_too_large", "bytes": n, "limit": 1048576}`.
 - An error over the limit has its longest strings shortened and gains `"truncated": true` and `"original_bytes": n`.
+- A step value over the checkpoint limit fails the task without a retry, with `"type": "checkpoint_too_large"` and the
+  `step_name`, `occurrence`, `bytes`, and `limit`. The step has already run, and a retry would only run it again to hit
+  the same limit.
 - If PostgreSQL still rejects a result, the task fails with `result_rejected` and the database message. A rejected
   error is replaced by `error_rejected` with that message, and the task keeps its retry policy.
   A batch that `complete_tasks` or `fail_tasks` rejects is written again one task at a time, so only that task is affected.
+- If PostgreSQL still rejects a step value, such as one holding `\u0000`, the task fails without a retry with
+  `checkpoint_rejected` and the database message.
 
 ## Roles
 

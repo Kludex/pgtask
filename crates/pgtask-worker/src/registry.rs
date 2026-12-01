@@ -9,6 +9,8 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info_span};
 
+use crate::outcome::{CHECKPOINT_LIMIT_BYTES, jsonb_text_len};
+
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, HandlerError>> + Send>>;
 
 type HandlerFunction = dyn Fn(Task, TaskContext) -> HandlerFuture + Send + Sync;
@@ -43,6 +45,26 @@ impl HandlerError {
 
     fn checkpoint(kind: &'static str, message: impl Into<String>) -> Self {
         Self::failure(kind, message, true)
+    }
+
+    /// The step already ran and its value can never be stored, so running the task again only repeats the step.
+    fn checkpoint_too_large(step_name: &StepName, occurrence: u32, bytes: usize) -> Self {
+        Self {
+            error: json!({
+                "type": "checkpoint_too_large",
+                "message": format!(
+                    "the value of step `{step_name}` is {bytes} bytes, over the {CHECKPOINT_LIMIT_BYTES} byte \
+                     checkpoint limit"
+                ),
+                "step_name": step_name.as_str(),
+                "occurrence": occurrence,
+                "bytes": bytes,
+                "limit": CHECKPOINT_LIMIT_BYTES,
+                "retryable": false,
+            }),
+            retryable: false,
+            control: HandlerControl::Failure,
+        }
     }
 
     fn failure(kind: &'static str, message: impl Into<String>, retryable: bool) -> Self {
@@ -105,6 +127,10 @@ impl TaskContext {
                 return Ok(checkpoint.value);
             }
             let value = operation().await?;
+            let bytes = jsonb_text_len(&value);
+            if bytes > CHECKPOINT_LIMIT_BYTES {
+                return Err(HandlerError::checkpoint_too_large(step_name, occurrence, bytes));
+            }
             self.store
                 .commit_checkpoint(
                     self.task_id,
@@ -115,7 +141,13 @@ impl TaskContext {
                     &value,
                 )
                 .await
-                .map_err(|error| HandlerError::checkpoint("checkpoint_write_error", error.to_string()))?
+                .map_err(|error| {
+                    if error.is_rejected_value() {
+                        HandlerError::failure("checkpoint_rejected", error.to_string(), false)
+                    } else {
+                        HandlerError::checkpoint("checkpoint_write_error", error.to_string())
+                    }
+                })?
                 .map(|checkpoint| checkpoint.value)
                 .ok_or_else(|| HandlerError::checkpoint("lease_lost", "task lease is no longer active"))
         }

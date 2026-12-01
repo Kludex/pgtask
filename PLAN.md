@@ -124,7 +124,7 @@ Task names are stable protocol identifiers. Long-lived workflows include an expl
 - Final failures remain queryable and may be retried administratively.
 - Cancellation is cooperative. A running handler receives cancellation when the next heartbeat observes it.
 - Graceful shutdown stops claiming, waits for handlers up to the configured grace period, and releases or expires unfinished leases safely.
-- Payload and result size limits are enforced before writes. Large artifacts belong in object storage.
+- Payload, result, and step value size limits are enforced before writes. Large artifacts belong in object storage.
 
 ## Worker capacity and overload protection
 

@@ -743,6 +743,51 @@ async def test_step_raises_the_operations_own_exception() -> None:
 
 
 @pytest.mark.anyio
+async def test_step_value_over_the_checkpoint_limit_fails_the_task_without_running_the_step_again() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    registry = TaskRegistry(f"python-step-size-{os.urandom(8).hex()}")
+    step_runs = 0
+    raised: list[str] = []
+
+    @registry.task("step.sized", retry_delay=0.001)
+    async def sized(task: Task, characters: int) -> str:
+        async def fetch() -> str:
+            nonlocal step_runs
+            step_runs += 1
+            return "x" * characters
+
+        try:
+            await task.step("fetch", fetch)
+        except pgtask.NonRetryableError as error:
+            raised.append(str(error))
+            raise
+        return "done"
+
+    # The two quotes of the JSON string count towards the 1 MiB limit.
+    fits = await client.enqueue(sized.request(1_048_574))
+    too_large = await client.enqueue(sized.request(1_048_575))
+    worker = Worker(database_url, registry, concurrency=2)
+    running = asyncio.create_task(worker.run())
+    outcomes = [await fits.result(timeout=10), await too_large.result(timeout=10)]
+    worker.shutdown()
+    await running
+
+    message = "the value of step `fetch` is 1048577 bytes, over the 1048576 byte checkpoint limit"
+    assert outcomes[0] is not None
+    assert (outcomes[0].state, outcomes[0].result) == ("succeeded", "done")
+    assert outcomes[1] is not None
+    assert outcomes[1].state == "failed"
+    assert outcomes[1].error == {
+        "type": "handler_error",
+        "message": f"NonRetryableError: {message}",
+        "retryable": False,
+    }
+    assert raised == [message]
+    assert step_runs == 2
+
+
+@pytest.mark.anyio
 async def test_python_handler_receives_trace_context_and_cancellation() -> None:
     database_url = os.environ["PGTASK_DATABASE_URL"]
     client = await Client.connect(database_url)
