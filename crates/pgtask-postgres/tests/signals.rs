@@ -113,6 +113,56 @@ async fn signals_are_immutable_and_close_both_wait_registration_races() {
 }
 
 #[tokio::test]
+async fn a_signal_at_the_size_limit_reaches_its_waiter_in_either_order() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    // The two quotes of the JSON string count towards the 1 MiB signal limit.
+    let value = json!("x".repeat(1_048_574));
+    let delivered = json!({"outcome": "signal", "value": value});
+    let signal_name = SignalName::new("approval").unwrap();
+    let step_name = StepName::new("wait-for-approval").unwrap();
+
+    for emitted_first in [true, false] {
+        let suffix = Uuid::new_v4();
+        let queue_name = QueueName::new(format!("signal-limit-{suffix}")).unwrap();
+        let task_name = TaskName::new(format!("signal-limit-task-{suffix}")).unwrap();
+        let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+        request.queue_name = queue_name.clone();
+        let task_id = store.enqueue(&request).await.unwrap().task_id;
+        let running = claim_for_signal(&store, &queue_name, &task_name).await;
+        let wait = || {
+            store.wait_for_signal(SignalWaitRequest {
+                task_id,
+                attempt: running.attempt,
+                lease_token: running.lease_token.unwrap(),
+                step_name: &step_name,
+                occurrence: 0,
+                signal_name: &signal_name,
+                signal_occurrence: 0,
+                timeout: None,
+            })
+        };
+
+        if emitted_first {
+            store.emit_signal(task_id, &signal_name, 0, &value).await.unwrap();
+            assert_eq!(wait().await.unwrap(), Some(SignalWait::Ready(delivered.clone())));
+        } else {
+            assert_eq!(wait().await.unwrap(), Some(SignalWait::Waiting));
+            store.emit_signal(task_id, &signal_name, 0, &value).await.unwrap();
+            let checkpoint = store
+                .get_checkpoint(task_id, running.handler_version, &step_name, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(checkpoint.value, delivered);
+        }
+    }
+}
+
+#[tokio::test]
 async fn signal_wait_timeout_resumes_with_a_durable_timeout_checkpoint() {
     let Some(database_url) = database_url() else {
         return;
