@@ -1,8 +1,8 @@
 //! Keeps handler outcomes inside what `pgtask.tasks` accepts, so one bad value cannot fail a write.
 //!
-//! The limits mirror `tasks_result_size_check` and `tasks_error_size_check`, which measure
-//! `octet_length(value::text)`: the size of the value as PostgreSQL prints `jsonb`, not as
-//! `serde_json` prints it. `jsonb` also rejects `\u0000`, which `serde_json` accepts.
+//! The limits mirror `tasks_result_size_check`, `tasks_error_size_check` and `checkpoints_value_check`,
+//! which measure `octet_length(value::text)`: the size of the value as PostgreSQL prints `jsonb`, not
+//! as `serde_json` prints it. `jsonb` also rejects `\u0000`, which `serde_json` accepts.
 
 use serde_json::{Map, Value, json};
 
@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 pub(crate) const RESULT_LIMIT_BYTES: usize = 1_048_576;
 /// `tasks_error_size_check` and `attempts_error_size_check`: `octet_length(error::text) <= 262144`.
 pub(crate) const ERROR_LIMIT_BYTES: usize = 262_144;
+/// `checkpoints_value_check`: `octet_length(value::text) <= 1048576`.
+pub(crate) const CHECKPOINT_LIMIT_BYTES: usize = 1_048_576;
 
 /// What `jsonb` cannot store in place of a NUL character.
 const NUL_REPLACEMENT: &str = "\\u0000";
@@ -187,7 +189,11 @@ fn jsonb_string_len(text: &str) -> usize {
 }
 
 /// `numeric_out` never prints an exponent: `1e21` prints 22 digits and `1.5e-7` prints `0.00000015`.
+/// `numeric` has no negative zero either, so `-0.0`, the one way `serde_json` prints it, becomes `0.0`.
 fn numeric_text_len(rendered: &str) -> usize {
+    if rendered == "-0.0" {
+        return "0.0".len();
+    }
     let Some((mantissa, exponent)) = rendered.split_once(['e', 'E']) else {
         return rendered.len();
     };
@@ -225,6 +231,7 @@ mod tests {
         assert_eq!(numeric_text_len("1.5e-7"), "0.00000015".len());
         assert_eq!(numeric_text_len("-2.5e3"), "-2500".len());
         assert_eq!(numeric_text_len("12.25"), 5);
+        assert_eq!(jsonb_text_len(&json!([-0.0, -0.5])), "[0.0, -0.5]".len());
     }
 
     #[test]

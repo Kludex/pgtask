@@ -278,7 +278,7 @@ and their tasks go back to `pending` without using up an attempt. Cancelling the
 re-raises `CancelledError` once the worker has stopped. A second cancellation stops waiting immediately, and those
 tasks are recovered only when their leases expire.
 
-`step` stores the operation result as JSON and reuses it after a retry or restart. `sleep_for`, `sleep_until`, `wait_for_signal`, and `wait_for_result` suspend the task and release its worker slot. `spawn` creates the child and records its identifier atomically.
+`step` stores the operation result as JSON and reuses it after a retry or restart. A result over 1 MiB cannot be stored, so `step` raises `pgtask.NonRetryableError`. Left uncaught, it fails the task with no retry, and the operation does not run again. Return a reference to a large value, such as a storage key or a URL, rather than the value. `sleep_for`, `sleep_until`, `wait_for_signal`, and `wait_for_result` suspend the task and release its worker slot. `spawn` creates the child and records its identifier atomically.
 
 A suspending call unwinds the handler by raising `pgtask.TaskSuspended`. It is an ordinary `Exception`, so a handler that wraps durable calls in `except Exception` must re-raise it first, or the worker records a failure instead of a suspension:
 
