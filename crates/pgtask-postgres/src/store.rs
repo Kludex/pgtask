@@ -1534,7 +1534,7 @@ impl Store {
 
     async fn suspend_task(&self, request: SuspendTaskRequest<'_>) -> Result<Option<OffsetDateTime>, PostgresError> {
         let occurrence = i32::try_from(request.occurrence).map_err(invalid_number)?;
-        let wake_at: Option<DateTime<Utc>> =
+        let wake_at: Option<OffsetDateTime> =
             sqlx::query_scalar("SELECT pgtask.suspend_task($1, $2, $3, $4, $5, $6, $7)")
                 .bind(request.task_id.as_uuid())
                 .bind(i32::from(request.attempt))
