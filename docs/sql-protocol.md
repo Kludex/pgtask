@@ -120,9 +120,15 @@ Enforced by check constraints, so an oversized value is rejected at write time r
 | Headers | 64 KiB |
 | Result | 1 MiB |
 | Error | 256 KiB |
-| Checkpoint | 1 MiB |
+| Signal | 1 MiB |
+| Step value | 1 MiB |
+| Checkpoint | 1 MiB + 1 KiB |
 
 Payloads are for identifiers and parameters. Put the bytes in object storage and pass a reference.
+
+A checkpoint holds a step value, or a child result or signal that PostgreSQL wraps in a small object. The extra 1 KiB is
+room for that wrapper, so a result or signal at its own limit still reaches the task that waits for it.
+`pgtask.commit_checkpoint` holds a step value to 1 MiB.
 
 Sizes are measured as `octet_length(value::text)`, the way PostgreSQL prints `jsonb`. `jsonb` also rejects `\u0000`.
 The Rust and Python workers check handler outcomes before writing them:
@@ -130,7 +136,7 @@ The Rust and Python workers check handler outcomes before writing them:
 - `\u0000` in a result or error string, or in an object key, is written as the six characters `\u0000`.
 - A result over the limit fails the task without a retry, with `{"type": "result_too_large", "bytes": n, "limit": 1048576}`.
 - An error over the limit has its longest strings shortened and gains `"truncated": true` and `"original_bytes": n`.
-- A step value over the checkpoint limit fails the task without a retry, with `"type": "checkpoint_too_large"` and the
+- A step value over its limit fails the task without a retry, with `"type": "checkpoint_too_large"` and the
   `step_name`, `occurrence`, `bytes`, and `limit`. The step has already run, and a retry would only run it again to hit
   the same limit.
 - If PostgreSQL still rejects a result, the task fails with `result_rejected` and the database message. A rejected
