@@ -388,24 +388,14 @@ async fn a_child_postgres_rejects_fails_its_parent_without_running_it_again() {
     let store = Store::connect(&database_url).await.unwrap();
     store.migrate().await.unwrap();
 
-    // A queue that is already full refuses a child for now, which is not a rejected value.
-    let full_queue = QueueName::new(format!("outcomes-full-{}", Uuid::new_v4().simple())).unwrap();
-    let mut config = QueueConfig::new(full_queue.clone());
-    config.max_outstanding_tasks = Some(std::num::NonZeroU64::MIN);
-    store.put_queue(&config).await.unwrap();
-    let mut occupant = EnqueueRequest::new(TaskName::new("occupant").unwrap(), json!({}));
-    occupant.queue_name = full_queue.clone();
-    store.enqueue(&occupant).await.unwrap();
-
-    let child = |queue_name: &QueueName| {
-        let mut request = EnqueueRequest::new(TaskName::new("child").unwrap(), json!({}));
+    let full_queue = full_queue(&store).await;
+    let scenario_queue = QueueName::new(format!("outcomes-{}", Uuid::new_v4().simple())).unwrap();
+    let child = |queue_name: &QueueName, payload: Value| {
+        let mut request = EnqueueRequest::new(TaskName::new("child").unwrap(), payload);
         request.queue_name = queue_name.clone();
         request
     };
-    let scenario_queue = QueueName::new(format!("outcomes-{}", Uuid::new_v4().simple())).unwrap();
-    let mut big_payload = child(&scenario_queue);
-    big_payload.payload = json!("x".repeat(1_100_000));
-    let mut big_headers = child(&scenario_queue);
+    let mut big_headers = child(&scenario_queue, json!({}));
     big_headers
         .headers
         .insert("trace".to_owned(), json!("x".repeat(70_000)));
@@ -413,9 +403,16 @@ async fn a_child_postgres_rejects_fails_its_parent_without_running_it_again() {
     let mut registry = HandlerRegistry::new();
     let mut runs = HashMap::new();
     for (name, request) in [
-        ("big-payload-child", big_payload),
+        (
+            "big-payload-child",
+            child(&scenario_queue, json!("x".repeat(1_100_000))),
+        ),
         ("big-headers-child", big_headers),
-        ("full-queue-child", child(&full_queue)),
+        ("nul-payload-child", child(&scenario_queue, json!("a\u{0}b"))),
+        ("full-queue-child", child(&full_queue, json!({}))),
+        // The spawn finds a checkpoint that names no child of this task. PostgreSQL raises the same
+        // SQLSTATE as for a broken `CHECK` constraint, but the request's values are not at fault.
+        ("foreign-checkpoint-child", child(&scenario_queue, json!({}))),
     ] {
         let counter = Arc::new(AtomicUsize::new(0));
         runs.insert(name, Arc::clone(&counter));
@@ -429,43 +426,76 @@ async fn a_child_postgres_rejects_fails_its_parent_without_running_it_again() {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let request = request.clone();
                 async move {
-                    let child_id = context.spawn(&StepName::new("spawn").unwrap(), 0, &request).await?;
+                    let step_name = StepName::new("spawn").unwrap();
+                    if name == "foreign-checkpoint-child" {
+                        context
+                            .step(&step_name, 0, || async { Ok(json!({"task_id": Uuid::new_v4()})) })
+                            .await?;
+                    }
+                    let child_id = context.spawn(&step_name, 0, &request).await?;
                     Ok(json!(child_id.to_string()))
                 }
             },
         );
     }
     let scenario = Scenario {
-        queue_name: scenario_queue,
+        queue_name: scenario_queue.clone(),
         registry,
         runs,
     };
     let finished = scenario.run(&store).await;
 
-    for (name, constraint) in [
+    for (name, reason) in [
         ("big-payload-child", "tasks_payload_size_check"),
         ("big-headers-child", "tasks_headers_size_check"),
+        ("nul-payload-child", "Unicode"),
     ] {
-        let (task, runs) = &finished[name];
-        assert_eq!(
-            (task.state, task.failed_attempts, *runs),
-            (TaskState::Failed, 1, 1),
-            "{name}"
-        );
-        let error = task.error.as_ref().unwrap();
-        assert_eq!(
-            (&error["type"], &error["retryable"]),
-            (&json!("child_spawn_rejected"), &json!(false)),
-            "{name}"
-        );
-        assert!(error["message"].as_str().unwrap().contains(constraint), "{error}");
+        let task = assert_spawn_failure(&finished[name], "child_spawn_rejected", 1, reason);
+        assert_eq!(store.task_checkpoints(task.id).await.unwrap(), [], "{name}");
     }
+    assert_eq!(
+        store
+            .task_count_by_state(&scenario_queue, TaskState::Pending)
+            .await
+            .unwrap(),
+        0,
+        "no rejected child was stored"
+    );
 
-    let (task, runs) = &finished["full-queue-child"];
-    assert_eq!((task.state, task.failed_attempts, *runs), (TaskState::Failed, 2, 2));
+    for (name, reason) in [
+        ("full-queue-child", "has reached its capacity"),
+        ("foreign-checkpoint-child", "does not reference a child of this task"),
+    ] {
+        assert_spawn_failure(&finished[name], "child_spawn_error", 2, reason);
+    }
+}
+
+/// A queue that is already full refuses a child for now, which is not a rejected value.
+async fn full_queue(store: &Store) -> QueueName {
+    let queue_name = QueueName::new(format!("outcomes-full-{}", Uuid::new_v4().simple())).unwrap();
+    let mut config = QueueConfig::new(queue_name.clone());
+    config.max_outstanding_tasks = Some(std::num::NonZeroU64::MIN);
+    store.put_queue(&config).await.unwrap();
+    let mut occupant = EnqueueRequest::new(TaskName::new("occupant").unwrap(), json!({}));
+    occupant.queue_name = queue_name.clone();
+    store.enqueue(&occupant).await.unwrap();
+    queue_name
+}
+
+/// A rejected spawn fails its task after one run; any other spawn failure uses both attempts.
+fn assert_spawn_failure<'a>(finished: &'a (Task, usize), kind: &str, runs: usize, reason: &str) -> &'a Task {
+    let (task, handler_runs) = finished;
     let error = task.error.as_ref().unwrap();
     assert_eq!(
-        (&error["type"], &error["retryable"]),
-        (&json!("child_spawn_error"), &json!(true))
+        (task.state, usize::from(task.failed_attempts), *handler_runs),
+        (TaskState::Failed, runs, runs),
+        "{error}"
     );
+    assert_eq!(
+        (&error["type"], &error["retryable"]),
+        (&json!(kind), &json!(kind == "child_spawn_error")),
+        "{error}"
+    );
+    assert!(error["message"].as_str().unwrap().contains(reason), "{error}");
+    task
 }

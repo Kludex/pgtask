@@ -292,7 +292,7 @@ impl TaskContext {
             })
             .await
             .map_err(|error| {
-                if error.is_rejected_value() {
+                if error.is_invalid_value() {
                     HandlerError::failure("child_spawn_rejected", error.to_string(), false)
                 } else {
                     HandlerError::checkpoint("child_spawn_error", error.to_string())

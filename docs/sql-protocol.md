@@ -144,9 +144,13 @@ The Rust and Python workers check handler outcomes before writing them:
   A batch that `complete_tasks` or `fail_tasks` rejects is written again one task at a time, so only that task is affected.
 - If PostgreSQL still rejects a step value, such as one holding `\u0000`, the task fails without a retry with
   `checkpoint_rejected` and the database message.
-- If PostgreSQL rejects a child that a task spawns, such as one whose payload or headers are over their limit, the
-  spawning task fails without a retry with `child_spawn_rejected` and the database message. A queue that is full is
-  not a rejection, and the spawn is retried.
+- If PostgreSQL rejects the values of a child that a task spawns, such as a payload or headers over their limit, the
+  spawning task fails without a retry with `child_spawn_rejected` and the database message. A full queue is not a
+  rejection: that failure stays retryable.
+
+A step or spawn failure reaches a Python handler as an exception. `checkpoint_too_large`, `checkpoint_rejected`, and
+`child_spawn_rejected` are raised as `pgtask.NonRetryableError`. Left uncaught, it fails the task, which records a
+`handler_error` with that message and `"retryable": false`.
 
 ## Roles
 
