@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 const PAGE_SIZE: usize = 100;
@@ -12,7 +12,7 @@ pub struct Page<T, C> {
 #[derive(FromRow)]
 pub struct QueueSummary {
     pub name: String,
-    pub paused_at: Option<DateTime<Utc>>,
+    pub paused_at: Option<OffsetDateTime>,
     pub pending_count: i64,
     pub ready_count: i64,
     pub routable_count: i64,
@@ -51,8 +51,8 @@ pub struct TaskSummary {
     pub task_name: String,
     pub state: String,
     pub attempt: i32,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
 }
 
 impl TaskSummary {
@@ -74,8 +74,8 @@ pub struct Attempt {
     #[sqlx(rename = "attempt")]
     pub number: i32,
     pub state: String,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub started_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
     pub error: Option<String>,
 }
 
@@ -84,7 +84,7 @@ pub struct Checkpoint {
     pub step_name: String,
     pub occurrence: i32,
     pub value: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
@@ -93,14 +93,14 @@ pub struct Signal {
     pub name: String,
     pub occurrence: i32,
     pub value: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
 pub struct AdministratorAudit {
     pub actor: String,
     pub action: String,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: OffsetDateTime,
 }
 
 #[derive(FromRow)]
@@ -116,9 +116,9 @@ pub struct TaskDetail {
     pub payload: String,
     pub result: Option<String>,
     pub error: Option<String>,
-    pub run_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub run_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
     #[sqlx(skip)]
     pub attempts: Vec<Attempt>,
     #[sqlx(skip)]
@@ -184,8 +184,8 @@ pub struct ScheduleSummary {
     pub kind: String,
     pub queue_name: String,
     pub task_name: String,
-    pub next_run_at: DateTime<Utc>,
-    pub paused_at: Option<DateTime<Utc>>,
+    pub next_run_at: OffsetDateTime,
+    pub paused_at: Option<OffsetDateTime>,
 }
 
 impl ScheduleSummary {
@@ -213,11 +213,11 @@ impl ScheduleSummary {
 
 #[derive(FromRow)]
 pub struct ScheduleOccurrence {
-    pub scheduled_for: DateTime<Utc>,
+    pub scheduled_for: OffsetDateTime,
     pub task_id: Uuid,
     pub state: String,
-    pub created_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
 }
 
 pub struct ScheduleDetail {
@@ -267,16 +267,16 @@ pub struct WorkerSummary {
     pub version: String,
     pub draining: bool,
     pub live: bool,
-    pub started_at: DateTime<Utc>,
-    pub heartbeat_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub started_at: OffsetDateTime,
+    pub heartbeat_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
 }
 
 impl WorkerSummary {
     pub async fn page(
         pool: &PgPool,
-        after: Option<(DateTime<Utc>, Uuid)>,
-    ) -> Result<Page<Self, (DateTime<Utc>, Uuid)>, sqlx::Error> {
+        after: Option<(OffsetDateTime, Uuid)>,
+    ) -> Result<Page<Self, (OffsetDateTime, Uuid)>, sqlx::Error> {
         let (after_started, after_id) = after.unzip();
         let mut items: Vec<Self> = sqlx::query_as(
             "SELECT id, queue_name, version, draining, live, started_at, heartbeat_at, expires_at \

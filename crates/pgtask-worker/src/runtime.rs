@@ -749,11 +749,7 @@ async fn execute(
     lease_token: pgtask_core::LeaseToken,
     lease_lost: CancellationToken,
 ) -> Result<(), TransitionError> {
-    let queue_latency = task
-        .updated_at
-        .signed_duration_since(task.created_at)
-        .to_std()
-        .unwrap_or_default();
+    let queue_latency = Duration::try_from(task.updated_at - task.created_at).unwrap_or_default();
     pgtask_otel::record_queue_latency(task.queue_name.as_str(), task.task_name.as_str(), queue_latency);
     let started_at = std::time::Instant::now();
     let context = crate::TaskContext::new(store.clone(), &task, lease_token, lease_lost.clone());

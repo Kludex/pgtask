@@ -102,6 +102,7 @@ async def test_python_worker_executes_a_registered_async_handler() -> None:
     queue_name = f"python-{os.urandom(8).hex()}"
     registry = TaskRegistry(queue_name)
     attempts: list[tuple[int, int]] = []
+    run_at = datetime(2026, 1, 1, microsecond=873590, tzinfo=timezone.utc)
 
     @registry.task("python.echo")
     async def echo(task: Task, payload: dict[str, int]) -> JSONValue:
@@ -111,7 +112,7 @@ async def test_python_worker_executes_a_registered_async_handler() -> None:
         assert task.headers == {}
         assert task.state == "running"
         assert task.max_attempts == 5
-        assert task.run_at >= task.created_at
+        assert task.run_at == run_at
         return {"echo": cast(JSONValue, payload), "attempt": task.attempt}
 
     @registry.task("python.retry", retry_delay=0.001)
@@ -123,7 +124,7 @@ async def test_python_worker_executes_a_registered_async_handler() -> None:
         return {"attempt": task.attempt}
 
     worker = Worker(database_url, registry, concurrency=2, poll_interval=30.0)
-    task = await client.enqueue(echo.request({"value": 42}))
+    task = await client.enqueue(echo.request({"value": 42}, run_at=run_at))
     retry_task = await client.enqueue(retry.request({}))
     pending = await task.inspect()
     assert pending is not None

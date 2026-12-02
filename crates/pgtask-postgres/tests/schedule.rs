@@ -4,13 +4,13 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, MisfirePolicy, QueueConfig, QueueName, ScheduleConfig, ScheduleDefinition,
     ScheduleError, ScheduleId, ScheduleName, Task, TaskName, WorkerId,
 };
 use pgtask_postgres::{PostgresError, Store};
 use serde_json::json;
+use time::{Duration as TimeDelta, OffsetDateTime};
 use uuid::Uuid;
 
 fn database_url() -> Option<String> {
@@ -57,7 +57,7 @@ async fn claim_after_materializing(
     Vec::new()
 }
 
-async fn materialize_two_intervals(store: &Store, schedule_id: ScheduleId, expected: DateTime<Utc>) -> i64 {
+async fn materialize_two_intervals(store: &Store, schedule_id: ScheduleId, expected: OffsetDateTime) -> i64 {
     sqlx::query_scalar("SELECT pgtask.materialize_schedule($1, $2, $3, $4)")
         .bind(schedule_id.as_uuid())
         .bind(expected)
@@ -89,7 +89,7 @@ async fn interval_schedule_reconciles_materializes_and_supports_dynamic_crud() {
     config.misfire_policy = MisfirePolicy::CatchUp {
         limit: NonZeroU16::new(2).unwrap(),
     };
-    config.start_at = Some(Utc::now() + TimeDelta::milliseconds(100));
+    config.start_at = Some(OffsetDateTime::now_utc() + TimeDelta::milliseconds(100));
 
     let created = store.put_schedule(&config).await.unwrap();
     let reconciled = store.put_schedule(&config).await.unwrap();
@@ -145,7 +145,7 @@ async fn skip_misfire_policy_round_trips() {
         request,
     );
     config.misfire_policy = MisfirePolicy::Skip;
-    config.start_at = Some(Utc::now() + TimeDelta::hours(1));
+    config.start_at = Some(OffsetDateTime::now_utc() + TimeDelta::hours(1));
 
     let schedule = store.put_schedule(&config).await.unwrap();
     assert_eq!(schedule.config.misfire_policy, MisfirePolicy::Skip);
@@ -178,7 +178,7 @@ async fn schedule_backpressure_preserves_occurrences_at_queue_capacity() {
         ScheduleDefinition::interval(Duration::from_secs(10)).unwrap(),
         scheduled_request,
     );
-    config.start_at = Some(Utc::now() - TimeDelta::seconds(20));
+    config.start_at = Some(OffsetDateTime::now_utc() - TimeDelta::seconds(20));
     config.misfire_policy = MisfirePolicy::CatchUp {
         limit: NonZeroU16::new(2).unwrap(),
     };
@@ -255,7 +255,7 @@ async fn concurrent_schedulers_materialize_one_cron_occurrence() {
         ScheduleDefinition::cron("0 0 0 * * *").unwrap(),
         request,
     );
-    config.start_at = Some(Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc());
+    config.start_at = Some(OffsetDateTime::now_utc().date().midnight().assume_utc());
     let schedule = store.put_schedule(&config).await.unwrap();
 
     let (left, right) = tokio::join!(store.materialize_due_schedules(10), store.materialize_due_schedules(10));
@@ -292,7 +292,7 @@ async fn missed_occurrence_materialization_is_idempotent_across_restarts() {
         ScheduleDefinition::interval(Duration::from_secs(10)).unwrap(),
         request,
     );
-    config.start_at = Some(Utc::now() - TimeDelta::hours(24));
+    config.start_at = Some(OffsetDateTime::now_utc() - TimeDelta::hours(24));
     let schedule = store.put_schedule(&config).await.unwrap();
     drop(store);
 
@@ -351,7 +351,7 @@ async fn put_schedule_rejects_a_definition_with_no_future_occurrence_even_with_a
         ScheduleDefinition::cron("0 0 0 30 2 *").unwrap(),
         EnqueueRequest::new(TaskName::new("never").unwrap(), json!({})),
     );
-    config.start_at = Some(Utc::now());
+    config.start_at = Some(OffsetDateTime::now_utc());
     assert!(matches!(
         store.put_schedule(&config).await,
         Err(PostgresError::Schedule(ScheduleError::NoFutureOccurrence))
@@ -389,10 +389,10 @@ async fn an_unmaterializable_schedule_is_deferred_and_the_rest_of_the_batch_comm
         EnqueueRequest::new(TaskName::new("healthy").unwrap(), json!({})),
     );
     healthy.task.queue_name = QueueName::new("schedules").unwrap();
-    healthy.start_at = Some(Utc::now() - TimeDelta::seconds(1));
+    healthy.start_at = Some(OffsetDateTime::now_utc() - TimeDelta::seconds(1));
     let healthy = store.put_schedule(&healthy).await.unwrap();
 
-    let before = Utc::now();
+    let before = OffsetDateTime::now_utc();
     assert_eq!(store.materialize_due_schedules(10).await.unwrap(), 1);
     let materialized: i64 = sqlx::query_scalar("SELECT count(*) FROM pgtask.tasks WHERE schedule_id = $1")
         .bind(healthy.config.id.as_uuid())
@@ -400,7 +400,7 @@ async fn an_unmaterializable_schedule_is_deferred_and_the_rest_of_the_batch_comm
         .await
         .unwrap();
     assert_eq!(materialized, 1);
-    let deferred_until: DateTime<Utc> = sqlx::query_scalar("SELECT next_run_at FROM pgtask.schedules WHERE id = $1")
+    let deferred_until: OffsetDateTime = sqlx::query_scalar("SELECT next_run_at FROM pgtask.schedules WHERE id = $1")
         .bind(broken)
         .fetch_one(store.pool())
         .await

@@ -1,6 +1,5 @@
 use std::{str::FromStr, time::Duration};
 
-use chrono::{TimeDelta, Utc};
 use pgtask_core::{
     EnqueueRequest, LeaseToken, STORAGE_PROTOCOL_RANGE, ScheduleConfig, ScheduleDefinition, ScheduleName, SignalName,
     StepName, TaskId, TaskName,
@@ -8,6 +7,7 @@ use pgtask_core::{
 use pgtask_postgres::{PostgresError, ResultWaitRequest, SignalWaitRequest, Store};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgConnectOptions};
+use time::{Duration as TimeDelta, OffsetDateTime};
 use uuid::Uuid;
 
 fn database_url() -> Option<String> {
@@ -208,7 +208,7 @@ async fn rejects_corrupted_schedule_protocol_rows() {
         ScheduleDefinition::interval(Duration::from_secs(1)).unwrap(),
         EnqueueRequest::new(TaskName::new(format!("corrupt-task-{suffix}")).unwrap(), json!({})),
     );
-    schedule.start_at = Some(Utc::now() + TimeDelta::hours(1));
+    schedule.start_at = Some(OffsetDateTime::now_utc() + TimeDelta::hours(1));
     let schedule_id = store.put_schedule(&schedule).await.unwrap().config.id;
     sqlx::query("ALTER TABLE pgtask.schedules DROP CONSTRAINT schedules_kind_check, DROP CONSTRAINT schedules_check")
         .execute(store.pool())

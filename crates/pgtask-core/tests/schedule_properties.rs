@@ -15,9 +15,9 @@
 
 use std::{num::NonZeroU16, time::Duration};
 
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use pgtask_core::{MisfirePolicy, ScheduleDefinition, ScheduleError};
 use proptest::prelude::*;
+use time::{Duration as TimeDelta, OffsetDateTime, macros::datetime};
 
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES")
@@ -33,11 +33,11 @@ fn config() -> ProptestConfig {
     }
 }
 
-fn epoch() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+fn epoch() -> OffsetDateTime {
+    datetime!(2026-01-01 00:00:00 UTC)
 }
 
-fn first_due(definition: &ScheduleDefinition) -> DateTime<Utc> {
+fn first_due(definition: &ScheduleDefinition) -> OffsetDateTime {
     definition
         .next_after(epoch())
         .expect("generated schedule has a future occurrence")
@@ -63,7 +63,7 @@ fn any_policy() -> impl Strategy<Value = MisfirePolicy> {
 }
 
 /// A few real cron expressions rather than generated gibberish; the parser is
-/// the `cron` crate's problem, the arithmetic around it is ours.
+/// Croner's problem, the arithmetic around it is ours.
 fn any_cron() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("0 * * * * *".to_owned()),    // every minute

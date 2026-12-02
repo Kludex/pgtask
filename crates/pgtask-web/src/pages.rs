@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
-use chrono::{DateTime, Utc};
 use html_escape::{encode_double_quoted_attribute, encode_text};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339, macros::format_description};
 
 use crate::model::{
     Dashboard, QueueSummary, ScheduleDetail, ScheduleSummary, TaskDetail, TaskSummary, WorkerDetail, WorkerSummary,
@@ -25,11 +25,16 @@ fn layout(title: &str, body: &str) -> String {
     )
 }
 
-fn time(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+fn time(value: OffsetDateTime) -> String {
+    value
+        .to_offset(UtcOffset::UTC)
+        .format(format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .unwrap_or_else(|_| value.to_string())
 }
 
-fn optional_time(value: Option<DateTime<Utc>>) -> String {
+fn optional_time(value: Option<OffsetDateTime>) -> String {
     value.map_or_else(|| "-".to_owned(), time)
 }
 
@@ -315,13 +320,15 @@ pub fn schedule(detail: &ScheduleDetail, administrator: bool) -> String {
     layout("pgtask schedule", &body)
 }
 
-pub fn workers(workers: &[WorkerSummary], next: Option<(DateTime<Utc>, uuid::Uuid)>) -> String {
-    let pagination = next.map_or_else(String::new, |(started, id)| {
-        format!(
-            "<div class=\"pagination\"><a href=\"/workers?after_started={}&amp;after_id={id}\">Next page</a></div>",
-            started.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-        )
-    });
+pub fn workers(workers: &[WorkerSummary], next: Option<(OffsetDateTime, uuid::Uuid)>) -> String {
+    let pagination = next
+        .and_then(|(started, id)| {
+            let started = started.to_offset(UtcOffset::UTC).format(&Rfc3339).ok()?;
+            Some(format!(
+                "<div class=\"pagination\"><a href=\"/workers?after_started={started}&amp;after_id={id}\">Next page</a></div>"
+            ))
+        })
+        .unwrap_or_default();
     let body = format!(
         "<h1>Workers</h1><table><tr><th>ID</th><th>Queue</th><th>Version</th><th>Status</th><th>Draining</th>\
          <th>Heartbeat</th><th>Expires</th></tr>{}</table>{pagination}",

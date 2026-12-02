@@ -116,6 +116,33 @@ workers.
 `migrate` takes an advisory lock, so running it from ten places at once applies the schema once and
 the rest wait.
 
+## Check stored cron expressions
+
+This release parses cron expressions with a stricter library. Three spellings that used to work are now refused:
+
+| Spelling | Example | Write instead |
+| --- | --- | --- |
+| A full day or month name, `tues`, or `thurs` | `0 0 9 * * monday` | `0 0 9 * * mon` |
+| A wildcard inside a list | `0 0 1,* * * *` | `0 0 * * * *` |
+| A space inside a field | `1, 0 0 * * *` | `1,0 0 * * * *` |
+
+A stored schedule that uses one of them stops creating tasks. Each time it is due, the worker logs a warning and moves
+it one minute forward. Every other expression keeps its meaning, so nothing runs at a different time.
+
+Find the affected schedules before you upgrade, and rewrite them:
+
+```sql
+SELECT id, name, cron_expression
+FROM pgtask.schedule_view
+WHERE kind = 'cron'
+    AND (
+        cron_expression ~* '(january|february|march|april|june|july|august|september|october|november|december|sunday|monday|tuesday|wednesday|thursday|friday|saturday|tues|thurs)'
+        OR cron_expression ~ '(^|[\s,])[*?],|,[*?]([\s,]|$)'
+        OR cron_expression ~ '(^|\s)[,/-]|[,/-](\s|$)'
+        OR cron_expression ~ ',,|\*\*'
+    );
+```
+
 ## What happens to work in flight
 
 Each worker that gets replaced goes through the same path, and none of it is special to upgrades.

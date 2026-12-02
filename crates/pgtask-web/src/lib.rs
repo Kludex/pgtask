@@ -10,10 +10,10 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::PgPool;
 use thiserror::Error;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::model::{Dashboard, ScheduleDetail, TaskDetail, WorkerDetail};
@@ -73,7 +73,8 @@ struct NamePagination {
 
 #[derive(Deserialize)]
 struct WorkerPagination {
-    after_started: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    after_started: Option<OffsetDateTime>,
     after_id: Option<Uuid>,
 }
 

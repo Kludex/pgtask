@@ -1,10 +1,11 @@
 use std::{num::NonZeroU32, str::FromStr, time::Duration};
 
 use pgtask_core::{
-    EnqueueRequest, HandlerVersion, LeaseToken, NameError, QueueConfig, QueueName, RetryPolicy, ScheduleId,
-    ScheduleName, SignalName, StepName, StorageProtocolRange, TaskId, TaskName, TaskState, WorkerId,
+    Checkpoint, EnqueueRequest, HandlerVersion, LeaseToken, NameError, QueueConfig, QueueName, RetryPolicy, ScheduleId,
+    ScheduleName, SignalName, StepName, StorageProtocolRange, TaskId, TaskName, TaskResult, TaskState, WorkerId,
 };
 use serde_json::json;
+use time::macros::datetime;
 use uuid::Uuid;
 
 #[test]
@@ -108,6 +109,41 @@ fn task_defaults_and_states_are_explicit() {
         assert_eq!(state.is_terminal(), terminal);
         assert_eq!(serde_json::from_value::<TaskState>(json!(name)).unwrap(), state);
     }
+}
+
+#[test]
+fn task_timestamps_keep_their_wire_precision() {
+    for (timestamp, wire_value) in [
+        (datetime!(2026-11-29 13:51:25 UTC), "2026-11-29T13:51:25Z"),
+        (datetime!(2026-11-29 13:51:25.5 UTC), "2026-11-29T13:51:25.500Z"),
+        (datetime!(2026-11-29 13:51:25.87359 UTC), "2026-11-29T13:51:25.873590Z"),
+        (
+            datetime!(2026-11-29 13:51:25.12345678 +01:00),
+            "2026-11-29T12:51:25.123456780Z",
+        ),
+    ] {
+        let result = TaskResult {
+            state: TaskState::Succeeded,
+            result: Some(json!(42)),
+            error: None,
+            completed_at: Some(timestamp),
+        };
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["completed_at"], wire_value);
+        assert_eq!(serde_json::from_value::<TaskResult>(wire).unwrap(), result);
+    }
+
+    let checkpoint = Checkpoint {
+        task_id: TaskId::new(),
+        handler_version: HandlerVersion::default(),
+        step_name: StepName::new("step").unwrap(),
+        occurrence: 0,
+        value: json!(42),
+        created_at: datetime!(2026-11-29 13:51:25.5 UTC),
+    };
+    let wire = serde_json::to_value(&checkpoint).unwrap();
+    assert_eq!(wire["created_at"], "2026-11-29T13:51:25.500Z");
+    assert_eq!(serde_json::from_value::<Checkpoint>(wire).unwrap(), checkpoint);
 }
 
 #[test]

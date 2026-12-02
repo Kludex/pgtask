@@ -5,7 +5,6 @@
 
 use std::{str::FromStr, time::Duration};
 
-use chrono::{TimeDelta, Utc};
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, QueueName, ScheduleConfig, ScheduleDefinition, ScheduleName, SignalName, StepName,
     TaskName, WorkerId,
@@ -13,6 +12,7 @@ use pgtask_core::{
 use pgtask_postgres::{SignalWaitRequest, Store};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgConnectOptions};
+use time::{Duration as TimeDelta, OffsetDateTime};
 use uuid::Uuid;
 
 const FUTURE: Duration = Duration::from_hours(1);
@@ -65,7 +65,7 @@ async fn schedule_delay_is_absent_until_an_active_schedule_exists() {
     let task = EnqueueRequest::new(TaskName::new("idle-schedule-task").unwrap(), json!({}));
     let definition = ScheduleDefinition::interval(Duration::from_mins(1)).unwrap();
     let mut future = ScheduleConfig::new(ScheduleName::new("future").unwrap(), definition.clone(), task.clone());
-    future.start_at = Some(Utc::now() + TimeDelta::from_std(FUTURE).unwrap());
+    future.start_at = Some(OffsetDateTime::now_utc() + FUTURE);
     let future = store.put_schedule(&future).await.unwrap();
     assert_future_delay(store.next_schedule_delay().await.unwrap());
 
@@ -73,7 +73,7 @@ async fn schedule_delay_is_absent_until_an_active_schedule_exists() {
     assert_eq!(store.next_schedule_delay().await.unwrap(), None);
 
     let mut overdue = ScheduleConfig::new(ScheduleName::new("overdue").unwrap(), definition, task);
-    overdue.start_at = Some(Utc::now() - TimeDelta::minutes(1));
+    overdue.start_at = Some(OffsetDateTime::now_utc() - TimeDelta::minutes(1));
     store.put_schedule(&overdue).await.unwrap();
     assert_eq!(store.next_schedule_delay().await.unwrap(), Some(Duration::ZERO));
 
@@ -93,7 +93,7 @@ async fn task_delay_is_absent_until_a_pending_task_exists() {
 
     let mut future = EnqueueRequest::new(task_name.clone(), json!({}));
     future.queue_name = queue_name.clone();
-    future.run_at = Some(Utc::now() + TimeDelta::from_std(FUTURE).unwrap());
+    future.run_at = Some(OffsetDateTime::now_utc() + FUTURE);
     store.enqueue(&future).await.unwrap();
     assert_future_delay(store.next_task_delay(&queue_name, &capabilities).await.unwrap());
 

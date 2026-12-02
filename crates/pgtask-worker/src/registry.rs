@@ -159,7 +159,7 @@ impl TaskContext {
         &self,
         step_name: &StepName,
         occurrence: u32,
-        wake_at: chrono::DateTime<chrono::Utc>,
+        wake_at: time::OffsetDateTime,
     ) -> Result<(), HandlerError> {
         if self.checkpoint_exists(step_name, occurrence).await? {
             return Ok(());

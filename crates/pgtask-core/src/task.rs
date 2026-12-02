@@ -1,6 +1,6 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 
 use crate::{HandlerVersion, LeaseToken, QueueName, RetryPolicy, SignalName, StepName, TaskId, TaskName, WorkerId};
 
@@ -32,9 +32,9 @@ pub struct Queue {
     pub idempotency_retention: std::time::Duration,
     pub max_outstanding_tasks: Option<std::num::NonZeroU64>,
     pub starvation_timeout: std::time::Duration,
-    pub paused_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub paused_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,9 +50,9 @@ pub struct WorkerRecord {
     pub queue_name: QueueName,
     pub version: String,
     pub draining: bool,
-    pub started_at: DateTime<Utc>,
-    pub heartbeat_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub started_at: OffsetDateTime,
+    pub heartbeat_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
     pub capabilities: Vec<(TaskName, HandlerVersion)>,
 }
 
@@ -63,7 +63,8 @@ pub struct Checkpoint {
     pub step_name: StepName,
     pub occurrence: u32,
     pub value: Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -72,7 +73,8 @@ pub struct Signal {
     pub name: SignalName,
     pub occurrence: u32,
     pub value: Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -108,7 +110,8 @@ pub struct TaskResult {
     pub state: TaskState,
     pub result: Option<Value>,
     pub error: Option<Value>,
-    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub completed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,7 +120,8 @@ pub struct EnqueueRequest {
     pub handler_version: HandlerVersion,
     pub payload: Value,
     pub queue_name: QueueName,
-    pub run_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub run_at: Option<OffsetDateTime>,
     pub priority: i16,
     pub max_attempts: u16,
     pub idempotency_key: Option<String>,
@@ -157,17 +161,22 @@ pub struct Task {
     pub headers: Map<String, Value>,
     pub state: TaskState,
     pub priority: i16,
-    pub run_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub run_at: OffsetDateTime,
     pub attempt: u16,
     pub failed_attempts: u16,
     pub max_attempts: u16,
     pub retry_policy: Option<RetryPolicy>,
     pub lease_token: Option<LeaseToken>,
     pub lease_owner: Option<WorkerId>,
-    pub lease_expires_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub lease_expires_at: Option<OffsetDateTime>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp")]
+    pub updated_at: OffsetDateTime,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub completed_at: Option<OffsetDateTime>,
     pub result: Option<Value>,
     pub error: Option<Value>,
 }

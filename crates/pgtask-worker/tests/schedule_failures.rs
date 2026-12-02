@@ -2,7 +2,6 @@
 
 use std::{str::FromStr, time::Duration};
 
-use chrono::{TimeDelta, Utc};
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, QueueName, RetryPolicy, ScheduleConfig, ScheduleDefinition, ScheduleName,
     SignalName, StepName, TaskName, WorkerId,
@@ -11,6 +10,7 @@ use pgtask_postgres::{SignalWait, SignalWaitRequest, Store};
 use pgtask_worker::{HandlerRegistry, Worker, WorkerConfig};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgConnectOptions};
+use time::{Duration as TimeDelta, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -120,7 +120,7 @@ async fn an_unmaterializable_schedule_neither_spins_workers_nor_blocks_other_sch
         EnqueueRequest::new(TaskName::new("scheduled").unwrap(), json!({})),
     );
     healthy.task.queue_name = queue_name.clone();
-    healthy.start_at = Some(Utc::now() - TimeDelta::milliseconds(10));
+    healthy.start_at = Some(OffsetDateTime::now_utc() - TimeDelta::milliseconds(10));
     let healthy = store.put_schedule(&healthy).await.unwrap();
 
     let mut registry = HandlerRegistry::new();
