@@ -7,14 +7,14 @@ mod task;
 mod timestamp;
 
 pub use identifier::{
-    HandlerVersion, LeaseToken, NameError, QueueName, ScheduleId, ScheduleName, SignalName, StepName, TaskId, TaskName,
-    WorkerId,
+    ConcurrencyKey, HandlerVersion, LeaseToken, NameError, QueueName, ScheduleId, ScheduleName, SignalName, StepName,
+    TaskId, TaskName, WorkerId,
 };
 pub use retry::RetryPolicy;
 pub use schedule::{Materialization, MisfirePolicy, Schedule, ScheduleConfig, ScheduleDefinition, ScheduleError};
 pub use task::{
-    Checkpoint, EnqueueRequest, EnqueueResult, LeaseRenewal, Queue, QueueConfig, Signal, Task, TaskResult, TaskState,
-    WorkerRecord,
+    Checkpoint, ConcurrencyLimit, EnqueueRequest, EnqueueResult, LeaseRenewal, Queue, QueueConfig, Signal, Task,
+    TaskResult, TaskState, WorkerRecord,
 };
 
 /// Oldest storage protocol understood by this release.

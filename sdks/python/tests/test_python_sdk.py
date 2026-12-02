@@ -1079,3 +1079,73 @@ async def test_python_worker_releases_unfinished_tasks_after_shutdown_grace(stop
     )
     assert await cursor.fetchone() == (0, "released")
     await connection.close()
+
+
+@pytest.mark.anyio
+async def test_python_concurrency_limits_across_workers_and_transactional_enqueue() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    queue_name = f"python-conc-{os.urandom(8).hex()}"
+    registry = TaskRegistry(queue_name)
+
+    in_flight = 0
+    peak_in_flight = 0
+    seen: list[tuple[str | None, int | None]] = []
+
+    @registry.task("python.limited")
+    async def limited(task: Task, payload: dict[str, int]) -> int:
+        nonlocal in_flight, peak_in_flight
+        seen.append((task.concurrency_key, task.concurrency_limit))
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.05)
+            return payload["index"]
+        finally:
+            in_flight -= 1
+
+    await client.set_concurrency_limit(queue_name, "openrouter/kimi-k2.6", 2)
+    with pytest.raises(ValueError):
+        await client.set_concurrency_limit(queue_name, "openrouter/kimi-k2.6", 0)
+
+    handles: list[Any] = list(
+        await client.enqueue_many(
+            [
+                limited.request({"index": index}, concurrency_key="openrouter/kimi-k2.6", concurrency_limit=2)
+                for index in range(5)
+            ]
+        )
+    )
+
+    async with await AsyncConnection.connect(database_url) as connection:
+        with pytest.raises(ValueError, match="concurrency_limit requires concurrency_key"):
+            await Client.enqueue_on(
+                cast(TransactionConnection, connection),
+                limited.request({"index": 99}, concurrency_limit=1),
+            )
+        async with connection.transaction():
+            tx_task_id, tx_created = await Client.enqueue_on(
+                cast(TransactionConnection, connection),
+                limited.request({"index": 5}, concurrency_key="openrouter/kimi-k2.6", concurrency_limit=2),
+            )
+            assert tx_created is True
+            handles.append(client.task(tx_task_id))
+
+    worker_a = Worker(database_url, registry, concurrency=4, poll_interval=30.0)
+    worker_b = Worker(database_url, registry, concurrency=4, poll_interval=30.0)
+    run_a = asyncio.create_task(worker_a.run())
+    run_b = asyncio.create_task(worker_b.run())
+    try:
+        results = await asyncio.gather(*(handle.result(timeout=10.0) for handle in handles))
+    finally:
+        worker_a.shutdown()
+        worker_b.shutdown()
+        await asyncio.gather(run_a, run_b)
+
+    assert all(result is not None and result.state == "succeeded" for result in results)
+    assert peak_in_flight <= 2
+    assert len(seen) == 6
+    assert all(item == ("openrouter/kimi-k2.6", 2) for item in seen)
+    assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is True
+    assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is False

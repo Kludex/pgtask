@@ -24,11 +24,13 @@ type DefinitionOptions struct {
 
 // EnqueueOptions configures one task request.
 type EnqueueOptions struct {
-	RunAt          *time.Time
-	Priority       int16
-	MaxAttempts    int
-	IdempotencyKey *string
-	Headers        map[string]any
+	RunAt            *time.Time
+	Priority         int16
+	MaxAttempts      int
+	IdempotencyKey   *string
+	Headers          map[string]any
+	ConcurrencyKey   *string
+	ConcurrencyLimit *int
 }
 
 // EnqueueResult reports the durable task ID and whether this call created it.
@@ -44,15 +46,17 @@ type EnqueueRequest[Payload any] struct {
 }
 
 type enqueueRequestValue struct {
-	TaskName       string          `json:"task_name"`
-	Payload        json.RawMessage `json:"payload"`
-	QueueName      string          `json:"queue_name"`
-	HandlerVersion int             `json:"handler_version"`
-	RunAt          *time.Time      `json:"run_at"`
-	Priority       int16           `json:"priority"`
-	MaxAttempts    int             `json:"max_attempts"`
-	IdempotencyKey *string         `json:"idempotency_key"`
-	Headers        json.RawMessage `json:"headers"`
+	TaskName         string          `json:"task_name"`
+	Payload          json.RawMessage `json:"payload"`
+	QueueName        string          `json:"queue_name"`
+	HandlerVersion   int             `json:"handler_version"`
+	RunAt            *time.Time      `json:"run_at"`
+	Priority         int16           `json:"priority"`
+	MaxAttempts      int             `json:"max_attempts"`
+	IdempotencyKey   *string         `json:"idempotency_key"`
+	Headers          json.RawMessage `json:"headers"`
+	ConcurrencyKey   *string         `json:"concurrency_key,omitempty"`
+	ConcurrencyLimit *int            `json:"concurrency_limit,omitempty"`
 }
 
 // TaskDefinition binds a payload and result type to a registered task name.
@@ -134,19 +138,37 @@ func (definition TaskDefinition[Payload, Result]) EnqueueOn(
 	}
 	var id string
 	var created bool
-	err = executor.QueryRow(
-		ctx,
-		`SELECT task_id::text, created FROM pgtask.enqueue($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
-		request.TaskName,
-		request.Payload,
-		request.QueueName,
-		request.HandlerVersion,
-		request.RunAt,
-		request.Priority,
-		request.MaxAttempts,
-		request.IdempotencyKey,
-		request.Headers,
-	).Scan(&id, &created)
+	if request.ConcurrencyKey != nil {
+		err = executor.QueryRow(
+			ctx,
+			`SELECT task_id::text, created FROM pgtask.enqueue($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+			request.TaskName,
+			request.Payload,
+			request.QueueName,
+			request.HandlerVersion,
+			request.RunAt,
+			request.Priority,
+			request.MaxAttempts,
+			request.IdempotencyKey,
+			request.Headers,
+			request.ConcurrencyKey,
+			request.ConcurrencyLimit,
+		).Scan(&id, &created)
+	} else {
+		err = executor.QueryRow(
+			ctx,
+			`SELECT task_id::text, created FROM pgtask.enqueue($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+			request.TaskName,
+			request.Payload,
+			request.QueueName,
+			request.HandlerVersion,
+			request.RunAt,
+			request.Priority,
+			request.MaxAttempts,
+			request.IdempotencyKey,
+			request.Headers,
+		).Scan(&id, &created)
+	}
 	if err != nil {
 		return EnqueueResult{}, fmt.Errorf("enqueue task: %w", err)
 	}
@@ -213,6 +235,17 @@ func (definition TaskDefinition[Payload, Result]) requestValue(
 	if maxAttempts < 1 {
 		return enqueueRequestValue{}, errors.New("max attempts must be positive")
 	}
+	if options.ConcurrencyKey != nil && (*options.ConcurrencyKey == "" || len(*options.ConcurrencyKey) > 255) {
+		return enqueueRequestValue{}, errors.New("concurrency key must be 1 to 255 bytes")
+	}
+	if options.ConcurrencyLimit != nil {
+		if options.ConcurrencyKey == nil {
+			return enqueueRequestValue{}, errors.New("concurrency limit requires a concurrency key")
+		}
+		if *options.ConcurrencyLimit < 1 {
+			return enqueueRequestValue{}, errors.New("concurrency limit must be positive")
+		}
+	}
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return enqueueRequestValue{}, fmt.Errorf("encode payload: %w", err)
@@ -227,15 +260,17 @@ func (definition TaskDefinition[Payload, Result]) requestValue(
 		return enqueueRequestValue{}, fmt.Errorf("encode headers: %w", err)
 	}
 	return enqueueRequestValue{
-		TaskName:       definition.name,
-		Payload:        payloadJSON,
-		QueueName:      definition.queueName,
-		HandlerVersion: definition.handlerVersion,
-		RunAt:          options.RunAt,
-		Priority:       options.Priority,
-		MaxAttempts:    maxAttempts,
-		IdempotencyKey: options.IdempotencyKey,
-		Headers:        headersJSON,
+		TaskName:         definition.name,
+		Payload:          payloadJSON,
+		QueueName:        definition.queueName,
+		HandlerVersion:   definition.handlerVersion,
+		RunAt:            options.RunAt,
+		Priority:         options.Priority,
+		MaxAttempts:      maxAttempts,
+		IdempotencyKey:   options.IdempotencyKey,
+		Headers:          headersJSON,
+		ConcurrencyKey:   options.ConcurrencyKey,
+		ConcurrencyLimit: options.ConcurrencyLimit,
 	}, nil
 }
 

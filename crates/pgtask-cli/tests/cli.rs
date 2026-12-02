@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use pgtask::{
-    core::{EnqueueRequest, QueueName, TaskId, TaskName},
+    core::{ConcurrencyKey, EnqueueRequest, QueueName, TaskId, TaskName},
     postgres::Store,
 };
 use serde_json::json;
@@ -31,6 +31,7 @@ fn help_describes_the_administrative_commands() {
     assert!(stdout.contains("put"));
     assert!(stdout.contains("pause"));
     assert!(stdout.contains("resume"));
+    assert!(stdout.contains("concurrency"));
 }
 
 #[tokio::test]
@@ -128,4 +129,55 @@ async fn cancels_a_task_through_the_cli() {
         String::from_utf8(output.stdout).unwrap(),
         format!("task {task_id} cancelled\n")
     );
+}
+
+#[tokio::test]
+async fn manages_queue_concurrency_limits_through_the_cli() {
+    let Ok(database_url) = std::env::var("PGTASK_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let queue_name = QueueName::new(format!("cli-conc-{}", TaskId::new())).unwrap();
+    let key = ConcurrencyKey::new("openrouter/kimi-k2.6").unwrap();
+
+    let set = Command::new(env!("CARGO_BIN_EXE_pgtask"))
+        .args([
+            "queue",
+            "concurrency",
+            "set",
+            queue_name.as_str(),
+            key.as_str(),
+            "--limit",
+            "3",
+        ])
+        .env("PGTASK_DATABASE_URL", &database_url)
+        .output()
+        .unwrap();
+    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    assert_eq!(
+        store
+            .get_concurrency_limit(&queue_name, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .max_concurrent
+            .get(),
+        3
+    );
+
+    let delete = Command::new(env!("CARGO_BIN_EXE_pgtask"))
+        .args(["queue", "concurrency", "delete", queue_name.as_str(), key.as_str()])
+        .env("PGTASK_DATABASE_URL", &database_url)
+        .output()
+        .unwrap();
+    assert!(delete.status.success(), "{}", String::from_utf8_lossy(&delete.stderr));
+    assert_eq!(store.get_concurrency_limit(&queue_name, &key).await.unwrap(), None);
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_pgtask"))
+        .args(["queue", "concurrency", "delete", queue_name.as_str(), key.as_str()])
+        .env("PGTASK_DATABASE_URL", &database_url)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
 }

@@ -670,6 +670,87 @@ func TestResultDecodeError(t *testing.T) {
 	}
 }
 
+func TestConcurrencyLimitsEnqueue(t *testing.T) {
+	databaseURL := os.Getenv("PGTASK_DATABASE_URL")
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	client := pgtask.NewClient(pool)
+
+	queueName := fmt.Sprintf("go-conc-%d", time.Now().UnixNano())
+	definition, err := pgtask.DefineTask[reportPayload, reportResult](
+		"go.limited",
+		pgtask.DefinitionOptions{QueueName: queueName},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	emptyKey := ""
+	tooLongKey := strings.Repeat("x", 256)
+	validKey := "openrouter/kimi-k2.6"
+	zeroLimit := 0
+	twoLimit := 2
+
+	for _, invalid := range []pgtask.EnqueueOptions{
+		{ConcurrencyKey: &emptyKey},
+		{ConcurrencyKey: &tooLongKey},
+		{ConcurrencyLimit: &twoLimit},
+		{ConcurrencyKey: &validKey, ConcurrencyLimit: &zeroLimit},
+	} {
+		if _, err := definition.Enqueue(ctx, client, reportPayload{}, invalid); err == nil {
+			t.Fatalf("expected validation error for options %#v", invalid)
+		}
+	}
+
+	single, err := definition.Enqueue(ctx, client, reportPayload{ReportID: "one"}, pgtask.EnqueueOptions{
+		ConcurrencyKey:   &validKey,
+		ConcurrencyLimit: &twoLimit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := definition.EnqueueMany(ctx, client, []pgtask.EnqueueRequest[reportPayload]{
+		{Payload: reportPayload{ReportID: "two"}, Options: pgtask.EnqueueOptions{ConcurrencyKey: &validKey}},
+		{
+			Payload: reportPayload{ReportID: "three"},
+			Options: pgtask.EnqueueOptions{ConcurrencyKey: &validKey, ConcurrencyLimit: &twoLimit},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var storedKey *string
+	var storedLimit *int
+	for _, tc := range []struct {
+		id        string
+		wantLimit *int
+	}{
+		{single.ID, &twoLimit},
+		{batch[0].ID, nil},
+		{batch[1].ID, &twoLimit},
+	} {
+		if err := pool.QueryRow(
+			ctx,
+			"SELECT concurrency_key, concurrency_limit FROM pgtask.tasks WHERE id = $1::uuid",
+			tc.id,
+		).Scan(&storedKey, &storedLimit); err != nil {
+			t.Fatal(err)
+		}
+		if storedKey == nil || *storedKey != validKey {
+			t.Fatalf("task %s concurrency_key = %v, want %q", tc.id, storedKey, validKey)
+		}
+		if (storedLimit == nil) != (tc.wantLimit == nil) ||
+			(storedLimit != nil && *storedLimit != *tc.wantLimit) {
+			t.Fatalf("task %s concurrency_limit = %v, want %v", tc.id, storedLimit, tc.wantLimit)
+		}
+	}
+}
+
 func TestMain(m *testing.M) {
 	if os.Getenv("PGTASK_DATABASE_URL") == "" {
 		fmt.Fprintln(os.Stderr, "PGTASK_DATABASE_URL is required")

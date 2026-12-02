@@ -6,10 +6,10 @@ use std::{
 };
 
 use pgtask_core::{
-    Checkpoint, EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal, LeaseToken, MisfirePolicy, Queue,
-    QueueConfig, QueueName, RetryPolicy, Schedule, ScheduleConfig, ScheduleDefinition, ScheduleError, ScheduleId,
-    ScheduleName, Signal, SignalName, StepName, StorageProtocolRange, Task, TaskId, TaskName, TaskResult, TaskState,
-    WorkerId, WorkerRecord,
+    Checkpoint, ConcurrencyKey, ConcurrencyLimit, EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal,
+    LeaseToken, MisfirePolicy, Queue, QueueConfig, QueueName, RetryPolicy, Schedule, ScheduleConfig,
+    ScheduleDefinition, ScheduleError, ScheduleId, ScheduleName, Signal, SignalName, StepName, StorageProtocolRange,
+    Task, TaskId, TaskName, TaskResult, TaskState, WorkerId, WorkerRecord,
 };
 use serde_json::{Value, json};
 use sqlx::{
@@ -43,6 +43,10 @@ pub enum PostgresError {
     InvalidTask(String),
     #[error("max_attempts must be greater than zero")]
     InvalidMaxAttempts,
+    #[error("concurrency_limit requires a concurrency_key")]
+    ConcurrencyLimitWithoutKey,
+    #[error("concurrency limit exceeds the Postgres integer range")]
+    InvalidConcurrencyLimit,
     #[error("claim limit must be greater than zero")]
     InvalidClaimLimit,
     #[error("retention limit must be greater than zero")]
@@ -902,6 +906,71 @@ impl Store {
         row.map(Queue::try_from).transpose()
     }
 
+    pub async fn put_concurrency_limit(
+        &self,
+        queue_name: &QueueName,
+        concurrency_key: &ConcurrencyKey,
+        max_concurrent: NonZeroU32,
+    ) -> Result<ConcurrencyLimit, PostgresError> {
+        let max_concurrent = i32::try_from(max_concurrent.get()).map_err(|_| PostgresError::InvalidConcurrencyLimit)?;
+        let row: ConcurrencyLimitRow = sqlx::query_as(
+            "SELECT queue_name, concurrency_key, max_concurrent, created_at, updated_at \
+             FROM pgtask.put_concurrency_limit($1, $2, $3)",
+        )
+        .bind(queue_name.as_str())
+        .bind(concurrency_key.as_str())
+        .bind(max_concurrent)
+        .fetch_one(&self.pool)
+        .await?;
+        ConcurrencyLimit::try_from(row)
+    }
+
+    pub async fn delete_concurrency_limit(
+        &self,
+        queue_name: &QueueName,
+        concurrency_key: &ConcurrencyKey,
+    ) -> Result<bool, PostgresError> {
+        let deleted = sqlx::query_scalar("SELECT pgtask.delete_concurrency_limit($1, $2)")
+            .bind(queue_name.as_str())
+            .bind(concurrency_key.as_str())
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(deleted)
+    }
+
+    pub async fn get_concurrency_limit(
+        &self,
+        queue_name: &QueueName,
+        concurrency_key: &ConcurrencyKey,
+    ) -> Result<Option<ConcurrencyLimit>, PostgresError> {
+        let row: Option<ConcurrencyLimitRow> = sqlx::query_as(
+            "SELECT queue_name, concurrency_key, max_concurrent, created_at, updated_at \
+             FROM pgtask.concurrency_limit_view \
+             WHERE queue_name = $1 AND concurrency_key = $2",
+        )
+        .bind(queue_name.as_str())
+        .bind(concurrency_key.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ConcurrencyLimit::try_from).transpose()
+    }
+
+    pub async fn list_concurrency_limits(
+        &self,
+        queue_name: &QueueName,
+    ) -> Result<Vec<ConcurrencyLimit>, PostgresError> {
+        let rows: Vec<ConcurrencyLimitRow> = sqlx::query_as(
+            "SELECT queue_name, concurrency_key, max_concurrent, created_at, updated_at \
+             FROM pgtask.concurrency_limit_view \
+             WHERE queue_name = $1 \
+             ORDER BY concurrency_key",
+        )
+        .bind(queue_name.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ConcurrencyLimit::try_from).collect()
+    }
+
     pub async fn put_schedule(&self, config: &ScheduleConfig) -> Result<Schedule, PostgresError> {
         Self::validate_request(&config.task)?;
         let now: OffsetDateTime = sqlx::query_scalar("SELECT statement_timestamp()")
@@ -1136,6 +1205,10 @@ impl Store {
         Self::validate_request(request)?;
         let handler_version =
             i32::try_from(request.handler_version.get()).map_err(|_| PostgresError::InvalidHandlerVersion)?;
+        let concurrency_limit = request
+            .concurrency_limit
+            .map(|limit| i32::try_from(limit.get()).map_err(|_| PostgresError::InvalidConcurrencyLimit))
+            .transpose()?;
         let span = info_span!(
             "pgtask.enqueue",
             otel.kind = "producer",
@@ -1143,7 +1216,23 @@ impl Store {
             pgtask.queue.name = %request.queue_name,
         );
         let headers = pgtask_otel::inject_span_context(&request.headers, &span);
-        let row: EnqueueRow =
+        let row: EnqueueRow = if let Some(concurrency_key) = &request.concurrency_key {
+            sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
+                .bind(request.task_name.as_str())
+                .bind(&request.payload)
+                .bind(request.queue_name.as_str())
+                .bind(handler_version)
+                .bind(request.run_at)
+                .bind(request.priority)
+                .bind(i32::from(request.max_attempts))
+                .bind(&request.idempotency_key)
+                .bind(Value::Object(headers))
+                .bind(concurrency_key.as_str())
+                .bind(concurrency_limit)
+                .fetch_one(&self.pool)
+                .instrument(span)
+                .await?
+        } else {
             sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9)")
                 .bind(request.task_name.as_str())
                 .bind(&request.payload)
@@ -1156,7 +1245,8 @@ impl Store {
                 .bind(Value::Object(headers))
                 .fetch_one(&self.pool)
                 .instrument(span)
-                .await?;
+                .await?
+        };
 
         let result: EnqueueResult = row.into();
         if result.created {
@@ -1170,6 +1260,11 @@ impl Store {
         let parent_occurrence = i32::try_from(request.occurrence).map_err(invalid_number)?;
         let handler_version =
             i32::try_from(request.task.handler_version.get()).map_err(|_| PostgresError::InvalidHandlerVersion)?;
+        let concurrency_limit = request
+            .task
+            .concurrency_limit
+            .map(|limit| i32::try_from(limit.get()).map_err(|_| PostgresError::InvalidConcurrencyLimit))
+            .transpose()?;
         let span = info_span!(
             "pgtask.spawn",
             otel.kind = "producer",
@@ -1180,25 +1275,49 @@ impl Store {
             pgtask.step.occurrence = request.occurrence,
         );
         let headers = pgtask_otel::inject_span_context(&request.task.headers, &span);
-        let row: Option<EnqueueRow> = sqlx::query_as(
-            "SELECT task_id, created FROM pgtask.spawn_task($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-        )
-        .bind(request.parent_task_id.as_uuid())
-        .bind(i32::from(request.parent_attempt))
-        .bind(request.parent_lease_token.as_uuid())
-        .bind(request.step_name.as_str())
-        .bind(parent_occurrence)
-        .bind(request.task.task_name.as_str())
-        .bind(&request.task.payload)
-        .bind(request.task.queue_name.as_str())
-        .bind(handler_version)
-        .bind(request.task.run_at)
-        .bind(request.task.priority)
-        .bind(i32::from(request.task.max_attempts))
-        .bind(Value::Object(headers))
-        .fetch_optional(&self.pool)
-        .instrument(span)
-        .await?;
+        let row: Option<EnqueueRow> = if let Some(concurrency_key) = &request.task.concurrency_key {
+            sqlx::query_as(
+                "SELECT task_id, created FROM pgtask.spawn_task($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+            )
+            .bind(request.parent_task_id.as_uuid())
+            .bind(i32::from(request.parent_attempt))
+            .bind(request.parent_lease_token.as_uuid())
+            .bind(request.step_name.as_str())
+            .bind(parent_occurrence)
+            .bind(request.task.task_name.as_str())
+            .bind(&request.task.payload)
+            .bind(request.task.queue_name.as_str())
+            .bind(handler_version)
+            .bind(request.task.run_at)
+            .bind(request.task.priority)
+            .bind(i32::from(request.task.max_attempts))
+            .bind(Value::Object(headers))
+            .bind(concurrency_key.as_str())
+            .bind(concurrency_limit)
+            .fetch_optional(&self.pool)
+            .instrument(span)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT task_id, created FROM pgtask.spawn_task($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            )
+            .bind(request.parent_task_id.as_uuid())
+            .bind(i32::from(request.parent_attempt))
+            .bind(request.parent_lease_token.as_uuid())
+            .bind(request.step_name.as_str())
+            .bind(parent_occurrence)
+            .bind(request.task.task_name.as_str())
+            .bind(&request.task.payload)
+            .bind(request.task.queue_name.as_str())
+            .bind(handler_version)
+            .bind(request.task.run_at)
+            .bind(request.task.priority)
+            .bind(i32::from(request.task.max_attempts))
+            .bind(Value::Object(headers))
+            .fetch_optional(&self.pool)
+            .instrument(span)
+            .await?
+        };
         let result = row.map(EnqueueResult::from);
         if let Some(result) = result {
             self.wake_task_changes(request.parent_task_id);
@@ -1216,6 +1335,10 @@ impl Store {
         Self::validate_request(request)?;
         let handler_version =
             i32::try_from(request.handler_version.get()).map_err(|_| PostgresError::InvalidHandlerVersion)?;
+        let concurrency_limit = request
+            .concurrency_limit
+            .map(|limit| i32::try_from(limit.get()).map_err(|_| PostgresError::InvalidConcurrencyLimit))
+            .transpose()?;
         let span = info_span!(
             "pgtask.enqueue",
             otel.kind = "producer",
@@ -1223,7 +1346,23 @@ impl Store {
             pgtask.queue.name = %request.queue_name,
         );
         let headers = pgtask_otel::inject_span_context(&request.headers, &span);
-        let row: EnqueueRow =
+        let row: EnqueueRow = if let Some(concurrency_key) = &request.concurrency_key {
+            sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
+                .bind(request.task_name.as_str())
+                .bind(&request.payload)
+                .bind(request.queue_name.as_str())
+                .bind(handler_version)
+                .bind(request.run_at)
+                .bind(request.priority)
+                .bind(i32::from(request.max_attempts))
+                .bind(&request.idempotency_key)
+                .bind(Value::Object(headers))
+                .bind(concurrency_key.as_str())
+                .bind(concurrency_limit)
+                .fetch_one(connection)
+                .instrument(span)
+                .await?
+        } else {
             sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9)")
                 .bind(request.task_name.as_str())
                 .bind(&request.payload)
@@ -1236,7 +1375,8 @@ impl Store {
                 .bind(Value::Object(headers))
                 .fetch_one(connection)
                 .instrument(span)
-                .await?;
+                .await?
+        };
 
         let result: EnqueueResult = row.into();
         if result.created {
@@ -1343,6 +1483,12 @@ impl Store {
         if request.max_attempts == 0 {
             return Err(PostgresError::InvalidMaxAttempts);
         }
+        if request.concurrency_limit.is_some() && request.concurrency_key.is_none() {
+            return Err(PostgresError::ConcurrencyLimitWithoutKey);
+        }
+        if let Some(limit) = request.concurrency_limit {
+            i32::try_from(limit.get()).map_err(|_| PostgresError::InvalidConcurrencyLimit)?;
+        }
         Ok(())
     }
 
@@ -1382,7 +1528,10 @@ impl Store {
             SELECT id, queue_name, task_name, handler_version, payload, headers, state, priority,
                 run_at, attempt,
                 COALESCE((to_jsonb(claimed)->>'failed_attempts')::integer, attempt) AS failed_attempts,
-                max_attempts, lease_token, lease_owner, lease_expires_at, created_at, updated_at,
+                max_attempts,
+                to_jsonb(claimed)->>'concurrency_key' AS concurrency_key,
+                (to_jsonb(claimed)->>'concurrency_limit')::integer AS concurrency_limit,
+                lease_token, lease_owner, lease_expires_at, created_at, updated_at,
                 completed_at, result, error, parent_task_id, retry_kind, retry_base_delay_milliseconds,
                 retry_factor, retry_max_delay_milliseconds
             FROM pgtask.claim($1, $2, $3, $4, $5, $6) AS claimed
@@ -1413,7 +1562,10 @@ impl Store {
             SELECT id, queue_name, task_name, handler_version, payload, headers, state, priority,
                 run_at, attempt,
                 COALESCE((to_jsonb(task)->>'failed_attempts')::integer, attempt) AS failed_attempts,
-                max_attempts, lease_token, lease_owner, lease_expires_at, created_at, updated_at,
+                max_attempts,
+                to_jsonb(task)->>'concurrency_key' AS concurrency_key,
+                (to_jsonb(task)->>'concurrency_limit')::integer AS concurrency_limit,
+                lease_token, lease_owner, lease_expires_at, created_at, updated_at,
                 completed_at, result, error, parent_task_id, retry_kind, retry_base_delay_milliseconds,
                 retry_factor, retry_max_delay_milliseconds
             FROM pgtask.get_task($1) AS task
@@ -2057,6 +2209,15 @@ struct QueueRow {
 }
 
 #[derive(FromRow)]
+struct ConcurrencyLimitRow {
+    queue_name: String,
+    concurrency_key: String,
+    max_concurrent: i32,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+#[derive(FromRow)]
 struct ScheduleRow {
     id: Uuid,
     name: String,
@@ -2232,6 +2393,23 @@ impl WorkerRow {
     }
 }
 
+impl TryFrom<ConcurrencyLimitRow> for ConcurrencyLimit {
+    type Error = PostgresError;
+
+    fn try_from(row: ConcurrencyLimitRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            queue_name: QueueName::new(row.queue_name)
+                .map_err(|error| PostgresError::InvalidTask(error.to_string()))?,
+            concurrency_key: ConcurrencyKey::new(row.concurrency_key)
+                .map_err(|error| PostgresError::InvalidTask(error.to_string()))?,
+            max_concurrent: NonZeroU32::new(u32::try_from(row.max_concurrent).map_err(invalid_number)?)
+                .ok_or_else(|| PostgresError::InvalidTask("max_concurrent is zero".to_owned()))?,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
 impl TryFrom<QueueRow> for Queue {
     type Error = PostgresError;
 
@@ -2341,6 +2519,8 @@ struct TaskRow {
     attempt: i32,
     failed_attempts: i32,
     max_attempts: i32,
+    concurrency_key: Option<String>,
+    concurrency_limit: Option<i32>,
     retry_kind: Option<String>,
     retry_base_delay_milliseconds: Option<i64>,
     retry_factor: Option<i32>,
@@ -2388,6 +2568,17 @@ impl TryFrom<TaskRow> for Task {
             attempt: u16::try_from(row.attempt).map_err(invalid_number)?,
             failed_attempts: u16::try_from(row.failed_attempts).map_err(invalid_number)?,
             max_attempts: u16::try_from(row.max_attempts).map_err(invalid_number)?,
+            concurrency_key: row
+                .concurrency_key
+                .map(|key| ConcurrencyKey::new(key).map_err(|error| PostgresError::InvalidTask(error.to_string())))
+                .transpose()?,
+            concurrency_limit: row
+                .concurrency_limit
+                .map(|limit| {
+                    NonZeroU32::new(u32::try_from(limit).map_err(invalid_number)?)
+                        .ok_or_else(|| PostgresError::InvalidTask("concurrency_limit is zero".to_owned()))
+                })
+                .transpose()?,
             retry_policy: parse_retry_policy(
                 row.retry_kind.as_deref(),
                 row.retry_base_delay_milliseconds,

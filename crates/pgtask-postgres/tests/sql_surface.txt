@@ -34,6 +34,9 @@ function complete_tasks(p_completions jsonb) -> TABLE(request_index bigint, comp
 function configure_grants(p_owner regrole, p_producer regrole, p_worker regrole, p_observer regrole, p_administrator regrole) -> void VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: {owner}=X/{owner}
 
+function delete_concurrency_limit(p_queue_name text, p_concurrency_key text) -> boolean VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: pgtask_surface_administrator=X/{owner}, {owner}=X/{owner}
+
 function delete_expired_idempotency_keys(p_queue_name text, p_limit integer) -> bigint VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_administrator=X/{owner}, pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
 
@@ -53,6 +56,9 @@ function enforce_queue_capacity() -> trigger VOLATILE SECURITY DEFINER SET searc
   grants: {owner}=X/{owner}
 
 function enqueue(p_task_name text, p_payload jsonb, p_queue_name text, p_handler_version integer, p_run_at timestamp with time zone, p_priority smallint, p_max_attempts integer, p_idempotency_key text, p_headers jsonb) -> TABLE(task_id uuid, created boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: pgtask_surface_producer=X/{owner}, {owner}=X/{owner}
+
+function enqueue(p_task_name text, p_payload jsonb, p_queue_name text, p_handler_version integer, p_run_at timestamp with time zone, p_priority smallint, p_max_attempts integer, p_idempotency_key text, p_headers jsonb, p_concurrency_key text, p_concurrency_limit integer) -> TABLE(task_id uuid, created boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_producer=X/{owner}, {owner}=X/{owner}
 
 function enqueue_many(p_tasks jsonb) -> TABLE(request_index bigint, task_id uuid, created boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
@@ -97,6 +103,9 @@ function next_task_delay_milliseconds(p_queue_name text, p_task_names text[], p_
 function next_wait_delay_milliseconds() -> bigint STABLE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
 
+function notify_concurrency_slot_released() -> trigger VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: {owner}=X/{owner}
+
 function notify_ready_shard() -> trigger VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: {owner}=X/{owner}
 
@@ -108,6 +117,9 @@ function notify_resumed_queue_shard() -> trigger VOLATILE SECURITY DEFINER SET s
 
 function preserve_deleted_idempotency_key() -> trigger VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: {owner}=X/{owner}
+
+function put_concurrency_limit(p_queue_name text, p_concurrency_key text, p_max_concurrent integer) -> SETOF pgtask.concurrency_limits VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: pgtask_surface_administrator=X/{owner}, {owner}=X/{owner}
 
 function put_queue(p_name text, p_terminal_retention_seconds bigint, p_idempotency_retention_seconds bigint, p_max_outstanding_tasks bigint, p_starvation_timeout_seconds bigint) -> SETOF pgtask.queues VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_administrator=X/{owner}, {owner}=X/{owner}
@@ -160,6 +172,9 @@ function snapshot_task_retry_policy() -> trigger VOLATILE SECURITY DEFINER SET s
 function spawn_task(p_parent_task_id uuid, p_parent_attempt integer, p_parent_lease_token uuid, p_step_name text, p_occurrence integer, p_task_name text, p_payload jsonb, p_queue_name text, p_handler_version integer, p_run_at timestamp with time zone, p_priority smallint, p_max_attempts integer, p_headers jsonb) -> TABLE(task_id uuid, created boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
 
+function spawn_task(p_parent_task_id uuid, p_parent_attempt integer, p_parent_lease_token uuid, p_step_name text, p_occurrence integer, p_task_name text, p_payload jsonb, p_queue_name text, p_handler_version integer, p_run_at timestamp with time zone, p_priority smallint, p_max_attempts integer, p_headers jsonb, p_concurrency_key text, p_concurrency_limit integer) -> TABLE(task_id uuid, created boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
+
 function storage_protocol_range() -> TABLE(minimum integer, maximum integer) IMMUTABLE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_administrator=X/{owner}, pgtask_surface_observer=X/{owner}, pgtask_surface_producer=X/{owner}, pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
 
@@ -188,6 +203,12 @@ table attempts
   grants: {owner}=arwdDxtm/{owner}
 
 table checkpoints
+  grants: {owner}=arwdDxtm/{owner}
+
+table concurrency_limits
+  grants: {owner}=arwdDxtm/{owner}
+
+table concurrency_slots
   grants: {owner}=arwdDxtm/{owner}
 
 table handler_policies
@@ -227,6 +248,9 @@ view attempt_view(task_id uuid, attempt integer, lease_token uuid, worker_id uui
   grants: pgtask_surface_administrator=r/{owner}, pgtask_surface_observer=r/{owner}, {owner}=arwdDxtm/{owner}
 
 view checkpoint_view(task_id uuid, handler_version integer, step_name text, occurrence integer, value jsonb, created_at timestamp with time zone)
+  grants: pgtask_surface_administrator=r/{owner}, pgtask_surface_observer=r/{owner}, {owner}=arwdDxtm/{owner}
+
+view concurrency_limit_view(queue_name text, concurrency_key text, max_concurrent integer, created_at timestamp with time zone, updated_at timestamp with time zone)
   grants: pgtask_surface_administrator=r/{owner}, pgtask_surface_observer=r/{owner}, {owner}=arwdDxtm/{owner}
 
 view handler_policy_view(queue_name text, task_name text, handler_version integer, retry_kind text, retry_base_delay_milliseconds bigint, retry_factor integer, retry_max_delay_milliseconds bigint, created_at timestamp with time zone)

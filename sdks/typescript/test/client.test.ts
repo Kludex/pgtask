@@ -47,6 +47,8 @@ test("task definitions validate and preserve their typed request contract", () =
       maxAttempts: 3,
       idempotencyKey: "report-123:v2",
       headers: { source: "test" },
+      concurrencyKey: "openrouter/kimi-k2.6",
+      concurrencyLimit: 2,
     },
   );
   assert.deepEqual(
@@ -61,6 +63,8 @@ test("task definitions validate and preserve their typed request contract", () =
       maxAttempts: 3,
       idempotencyKey: "report-123:v2",
       headers: { source: "test" },
+      concurrencyKey: "openrouter/kimi-k2.6",
+      concurrencyLimit: 2,
     },
   );
 
@@ -77,6 +81,12 @@ test("task definitions validate and preserve their typed request contract", () =
     () => new EnqueueRequest("valid", null, { priority: Number.NaN }),
     () => new EnqueueRequest("valid", null, { maxAttempts: 0 }),
     () => new EnqueueRequest("valid", null, { runAt: new Date(Number.NaN) }),
+    () => new EnqueueRequest("valid", null, { concurrencyKey: "" }),
+    () => new EnqueueRequest("valid", null, { concurrencyKey: "x".repeat(256) }),
+    () => new EnqueueRequest("valid", null, { concurrencyLimit: 1 }),
+    () => new EnqueueRequest("valid", null, { concurrencyKey: "key", concurrencyLimit: 0 }),
+    () =>
+      new EnqueueRequest("valid", null, { concurrencyKey: "key", concurrencyLimit: 2_147_483_648 }),
   ];
   for (const invalid of invalidRequests) {
     assert.throws(invalid, TypeError);
@@ -379,4 +389,48 @@ test("database boundary failures remain explicit", async () => {
   connection.emit("error", new Error("listener disconnected"));
   await assert.rejects(waiting, /listener disconnected/);
   await disconnected.close();
+});
+
+test("enqueue and enqueueMany persist concurrencyKey and concurrencyLimit", async (t) => {
+  const databaseUrl = process.env.PGTASK_DATABASE_URL;
+  assert.ok(databaseUrl);
+  const pool = new Pool({ connectionString: databaseUrl });
+  const client = await Client.connect(databaseUrl);
+  t.after(async () => {
+    await client.close();
+    await pool.end();
+  });
+
+  const queueName = `ts-conc-${randomUUID()}`;
+  const taskDef = defineTask<RenderRequest, RenderResult>("reports.limited", { queueName });
+  const single = await client.enqueue(
+    taskDef.request(
+      { reportId: "single" },
+      { concurrencyKey: "openrouter/kimi-k2.6", concurrencyLimit: 2 },
+    ),
+  );
+  const batch = await client.enqueueMany([
+    taskDef.request({ reportId: "batch-1" }, { concurrencyKey: "openrouter/kimi-k2.6" }),
+    taskDef.request(
+      { reportId: "batch-2" },
+      { concurrencyKey: "openrouter/kimi-k2.6", concurrencyLimit: 1 },
+    ),
+  ]);
+
+  const rows = await pool.query<{
+    id: string;
+    concurrency_key: string | null;
+    concurrency_limit: number | null;
+  }>(
+    `SELECT id::text, concurrency_key, concurrency_limit
+     FROM pgtask.tasks
+     WHERE id = ANY($1::uuid[])
+     ORDER BY array_position($1::uuid[], id)`,
+    [[single.id, batch[0]!.id, batch[1]!.id]],
+  );
+  assert.deepEqual(rows.rows, [
+    { id: single.id, concurrency_key: "openrouter/kimi-k2.6", concurrency_limit: 2 },
+    { id: batch[0]!.id, concurrency_key: "openrouter/kimi-k2.6", concurrency_limit: null },
+    { id: batch[1]!.id, concurrency_key: "openrouter/kimi-k2.6", concurrency_limit: 1 },
+  ]);
 });

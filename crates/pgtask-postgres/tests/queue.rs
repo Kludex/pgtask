@@ -6,10 +6,10 @@ use std::{
 };
 
 use pgtask_core::{
-    EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal, QueueConfig, QueueName, RetryPolicy,
+    ConcurrencyKey, EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal, QueueConfig, QueueName, RetryPolicy,
     STORAGE_PROTOCOL_RANGE, STORAGE_PROTOCOL_VERSION, StepName, TaskId, TaskName, TaskState, WorkerId,
 };
-use pgtask_postgres::{PostgresError, Store, StoreConfig, TaskCompletion, TaskFailure};
+use pgtask_postgres::{PostgresError, SpawnRequest, Store, StoreConfig, TaskCompletion, TaskFailure};
 use serde_json::json;
 use sqlx::{
     Acquire, PgConnection,
@@ -2551,4 +2551,326 @@ async fn expired_worker_rows_are_deleted_after_their_grace_period() {
         .await
         .unwrap();
     assert_eq!(capabilities, 0);
+}
+
+#[tokio::test]
+async fn concurrency_limits_validate_and_manage_queue_entries() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let queue = QueueName::new(format!("conc-crud-{}", Uuid::new_v4())).unwrap();
+    let task_name = TaskName::new("conc.crud").unwrap();
+    let key = ConcurrencyKey::new("openrouter/kimi-k2.6").unwrap();
+
+    let mut bad = EnqueueRequest::new(task_name, json!({}));
+    bad.queue_name = queue.clone();
+    bad.concurrency_limit = Some(NonZeroU32::new(1).unwrap());
+    assert!(matches!(
+        store.enqueue(&bad).await,
+        Err(PostgresError::ConcurrencyLimitWithoutKey)
+    ));
+    bad.concurrency_key = Some(key.clone());
+    bad.concurrency_limit = Some(NonZeroU32::MAX);
+    assert!(matches!(
+        store.enqueue(&bad).await,
+        Err(PostgresError::InvalidConcurrencyLimit)
+    ));
+    assert!(matches!(
+        store.put_concurrency_limit(&queue, &key, NonZeroU32::MAX).await,
+        Err(PostgresError::InvalidConcurrencyLimit)
+    ));
+
+    let configured = store
+        .put_concurrency_limit(&queue, &key, NonZeroU32::new(2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(configured.queue_name, queue);
+    assert_eq!(configured.concurrency_key, key);
+    assert_eq!(configured.max_concurrent.get(), 2);
+    assert_eq!(
+        store.get_concurrency_limit(&queue, &key).await.unwrap(),
+        Some(configured.clone())
+    );
+    assert_eq!(store.list_concurrency_limits(&queue).await.unwrap(), vec![configured]);
+
+    assert!(store.delete_concurrency_limit(&queue, &key).await.unwrap());
+    assert!(!store.delete_concurrency_limit(&queue, &key).await.unwrap());
+    assert_eq!(store.get_concurrency_limit(&queue, &key).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn concurrency_limits_enforce_caps_and_skip_saturated_keys() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let queue = QueueName::new(format!("conc-queue-{}", Uuid::new_v4())).unwrap();
+    let task_name = TaskName::new("conc.work").unwrap();
+    let capabilities = [(task_name.clone(), HandlerVersion::default())];
+    let key_a = ConcurrencyKey::new("openrouter/kimi-k2.6").unwrap();
+    let key_b = ConcurrencyKey::new("openai/gpt-5").unwrap();
+
+    store
+        .put_concurrency_limit(&queue, &key_a, NonZeroU32::new(2).unwrap())
+        .await
+        .unwrap();
+
+    let mut keyed_a = EnqueueRequest::new(task_name.clone(), json!({"key": "a"}));
+    keyed_a.queue_name = queue.clone();
+    keyed_a.priority = 10;
+    keyed_a.concurrency_key = Some(key_a.clone());
+    store.enqueue(&keyed_a).await.unwrap();
+    let mut tx = store.pool().begin().await.unwrap();
+    Store::enqueue_on(&mut tx, &keyed_a).await.unwrap();
+    tx.commit().await.unwrap();
+    store.enqueue_many(&[keyed_a.clone(), keyed_a.clone()]).await.unwrap();
+
+    let mut keyed_b = EnqueueRequest::new(task_name.clone(), json!({"key": "b"}));
+    keyed_b.queue_name = queue.clone();
+    keyed_b.priority = 5;
+    keyed_b.concurrency_key = Some(key_b.clone());
+    keyed_b.concurrency_limit = Some(NonZeroU32::new(1).unwrap());
+    store.enqueue_many(&[keyed_b.clone(), keyed_b.clone()]).await.unwrap();
+
+    let mut unkeyed = EnqueueRequest::new(task_name.clone(), json!({"key": null}));
+    unkeyed.queue_name = queue.clone();
+    unkeyed.priority = 1;
+    store.enqueue(&unkeyed).await.unwrap();
+
+    let claimed = store
+        .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 4);
+    assert_eq!(
+        claimed
+            .iter()
+            .filter(|task| task.concurrency_key.as_ref() == Some(&key_a))
+            .count(),
+        2
+    );
+    assert_eq!(
+        claimed
+            .iter()
+            .filter(|task| task.concurrency_key.as_ref() == Some(&key_b))
+            .count(),
+        1
+    );
+    assert_eq!(claimed.iter().filter(|task| task.concurrency_key.is_none()).count(), 1);
+
+    let key_b_task = claimed
+        .iter()
+        .find(|task| task.concurrency_key.as_ref() == Some(&key_b))
+        .unwrap();
+    assert_eq!(key_b_task.concurrency_limit, Some(NonZeroU32::new(1).unwrap()));
+    let fetched = store.get_task(key_b_task.id).await.unwrap().unwrap();
+    assert_eq!(fetched.concurrency_key, Some(key_b.clone()));
+    assert_eq!(fetched.concurrency_limit, Some(NonZeroU32::new(1).unwrap()));
+
+    assert!(
+        store
+            .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.next_task_delay(&queue, &capabilities).await.unwrap(), None);
+
+    let first_a = claimed
+        .iter()
+        .find(|task| task.concurrency_key.as_ref() == Some(&key_a))
+        .unwrap();
+    assert!(
+        store
+            .complete(first_a.id, first_a.attempt, first_a.lease_token.unwrap(), None)
+            .await
+            .unwrap()
+    );
+    let next = store
+        .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].concurrency_key, Some(key_a.clone()));
+
+    assert!(store.delete_concurrency_limit(&queue, &key_a).await.unwrap());
+    let unblocked = store
+        .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(unblocked.len(), 1);
+    assert_eq!(unblocked[0].concurrency_key, Some(key_a));
+}
+
+#[tokio::test]
+async fn concurrency_slots_release_on_suspend_and_lease_recovery() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let queue = QueueName::new(format!("conc-release-{}", Uuid::new_v4())).unwrap();
+    let task_name = TaskName::new("conc.release").unwrap();
+    let capabilities = [(task_name.clone(), HandlerVersion::default())];
+    let key = ConcurrencyKey::new("openai/gpt-5").unwrap();
+
+    let mut req = EnqueueRequest::new(task_name, json!({}));
+    req.queue_name = queue.clone();
+    req.concurrency_key = Some(key.clone());
+    req.concurrency_limit = Some(NonZeroU32::new(1).unwrap());
+    store.enqueue_many(&[req.clone(), req]).await.unwrap();
+
+    let first = store
+        .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(
+        store
+            .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let sleep_step = StepName::new("sleep").unwrap();
+    assert!(
+        store
+            .sleep_for(
+                first[0].id,
+                first[0].attempt,
+                first[0].lease_token.unwrap(),
+                &sleep_step,
+                0,
+                Duration::from_hours(1),
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let second = store
+        .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].concurrency_key, Some(key.clone()));
+
+    sqlx::query("UPDATE pgtask.tasks SET lease_expires_at = statement_timestamp() - interval '1 second' WHERE id = $1")
+        .bind(second[0].id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(store.recover_expired(&queue, 10).await.unwrap(), 1);
+    let reclaimed = store
+        .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].id, second[0].id);
+    assert_eq!(reclaimed[0].concurrency_key, Some(key));
+}
+
+#[tokio::test]
+async fn concurrency_limits_are_strict_under_concurrent_workers_and_spawns() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let config = StoreConfig::new(&database_url).with_query_connections(NonZeroU32::new(24).unwrap());
+    let store = Arc::new(Store::connect_with_config(&config).await.unwrap());
+    store.migrate().await.unwrap();
+
+    let queue = QueueName::new(format!("conc-race-{}", Uuid::new_v4())).unwrap();
+    let task_name = TaskName::new("conc.race").unwrap();
+    let child_name = TaskName::new("conc.child").unwrap();
+    let key = ConcurrencyKey::new("rate-limited/model").unwrap();
+
+    // Queue limit = 3, per-task limit = 2 -> effective limit is the smaller one (2).
+    store
+        .put_concurrency_limit(&queue, &key, NonZeroU32::new(3).unwrap())
+        .await
+        .unwrap();
+
+    let mut req = EnqueueRequest::new(task_name.clone(), json!({}));
+    req.queue_name = queue.clone();
+    req.concurrency_key = Some(key.clone());
+    req.concurrency_limit = Some(NonZeroU32::new(2).unwrap());
+    let batch: Vec<_> = (0..12).map(|_| req.clone()).collect();
+    store.enqueue_many(&batch).await.unwrap();
+
+    // 12 concurrent workers race to claim simultaneously; at most 2 tasks may be claimed in total.
+    let barrier = Arc::new(Barrier::new(12));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let queue = queue.clone();
+        let capabilities = vec![(task_name.clone(), HandlerVersion::default())];
+        tasks.spawn(async move {
+            barrier.wait().await;
+            store
+                .claim(&queue, WorkerId::new(), &capabilities, 5, Duration::from_secs(30))
+                .await
+                .unwrap()
+        });
+    }
+    let mut claimed = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        claimed.extend(result.unwrap());
+    }
+    assert_eq!(claimed.len(), 2);
+
+    // Spawning a keyed child from a running parent carries concurrency_key and concurrency_limit,
+    // and enforces the limit on the spawned child too.
+    let parent = &claimed[0];
+    let mut child_req = EnqueueRequest::new(child_name.clone(), json!({}));
+    child_req.queue_name = queue.clone();
+    child_req.concurrency_key = Some(ConcurrencyKey::new("child/key").unwrap());
+    child_req.concurrency_limit = Some(NonZeroU32::new(1).unwrap());
+    let step_a = StepName::new("spawn-a").unwrap();
+    let step_b = StepName::new("spawn-b").unwrap();
+    let first_child = store
+        .spawn_task(SpawnRequest {
+            parent_task_id: parent.id,
+            parent_attempt: parent.attempt,
+            parent_lease_token: parent.lease_token.unwrap(),
+            step_name: &step_a,
+            occurrence: 0,
+            task: &child_req,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let second_child = store
+        .spawn_task(SpawnRequest {
+            parent_task_id: parent.id,
+            parent_attempt: parent.attempt,
+            parent_lease_token: parent.lease_token.unwrap(),
+            step_name: &step_b,
+            occurrence: 0,
+            task: &child_req,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first_child.task_id, second_child.task_id);
+
+    let claimed_children = store
+        .claim(
+            &queue,
+            WorkerId::new(),
+            &[(child_name, HandlerVersion::default())],
+            10,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed_children.len(), 1);
+    assert_eq!(claimed_children[0].concurrency_key, child_req.concurrency_key);
+    assert_eq!(claimed_children[0].concurrency_limit, child_req.concurrency_limit);
 }

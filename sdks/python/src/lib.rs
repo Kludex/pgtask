@@ -10,8 +10,8 @@ use std::{
 
 use pgtask::{
     core::{
-        EnqueueRequest, HandlerVersion, QueueName, RetryPolicy, SignalName, StepName, Task, TaskId, TaskName,
-        TaskResult,
+        ConcurrencyKey, EnqueueRequest, HandlerVersion, QueueName, RetryPolicy, SignalName, StepName, Task, TaskId,
+        TaskName, TaskResult,
     },
     postgres::{Store, StoreConfig, TaskChanges, TaskResultWait},
     worker::{HandlerError, HandlerRegistry, TaskContext, Worker, WorkerConfig},
@@ -265,6 +265,44 @@ impl PythonClient {
             py,
             async move { store.cancel(task_id).await.map_err(runtime_error) },
         )
+    }
+
+    fn set_concurrency_limit<'py>(
+        &self,
+        py: Python<'py>,
+        queue_name: String,
+        concurrency_key: String,
+        max_concurrent: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let queue_name = QueueName::new(queue_name).map_err(value_error)?;
+        let concurrency_key = ConcurrencyKey::new(concurrency_key).map_err(value_error)?;
+        let max_concurrent =
+            NonZeroU32::new(max_concurrent).ok_or_else(|| PyValueError::new_err("max_concurrent must be positive"))?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            store
+                .put_concurrency_limit(&queue_name, &concurrency_key, max_concurrent)
+                .await
+                .map_err(runtime_error)?;
+            Ok(())
+        })
+    }
+
+    fn delete_concurrency_limit<'py>(
+        &self,
+        py: Python<'py>,
+        queue_name: String,
+        concurrency_key: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let queue_name = QueueName::new(queue_name).map_err(value_error)?;
+        let concurrency_key = ConcurrencyKey::new(concurrency_key).map_err(value_error)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            store
+                .delete_concurrency_limit(&queue_name, &concurrency_key)
+                .await
+                .map_err(runtime_error)
+        })
     }
 }
 

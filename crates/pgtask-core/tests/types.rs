@@ -1,8 +1,9 @@
 use std::{num::NonZeroU32, str::FromStr, time::Duration};
 
 use pgtask_core::{
-    Checkpoint, EnqueueRequest, HandlerVersion, LeaseToken, NameError, QueueConfig, QueueName, RetryPolicy, ScheduleId,
-    ScheduleName, SignalName, StepName, StorageProtocolRange, TaskId, TaskName, TaskResult, TaskState, WorkerId,
+    Checkpoint, ConcurrencyKey, EnqueueRequest, HandlerVersion, LeaseToken, NameError, QueueConfig, QueueName,
+    RetryPolicy, ScheduleId, ScheduleName, SignalName, StepName, StorageProtocolRange, TaskId, TaskName, TaskResult,
+    TaskState, WorkerId,
 };
 use serde_json::json;
 use time::macros::datetime;
@@ -41,9 +42,19 @@ fn names_validate_and_support_their_value_conversions() {
     assert_name!(SignalName, "signal");
     assert_name!(StepName, "step");
     assert_name!(TaskName, "task");
+    assert_name!(ConcurrencyKey, "openrouter/kimi-k2.6");
     assert_eq!(QueueName::default().as_str(), "default");
 
     assert!(matches!(QueueName::new(""), Err(NameError::Empty { .. })));
+    assert!(matches!(ConcurrencyKey::new(""), Err(NameError::Empty { .. })));
+    assert!(matches!(
+        ConcurrencyKey::new("x".repeat(256)),
+        Err(NameError::TooLong {
+            maximum: 255,
+            actual: 256,
+            ..
+        })
+    ));
     assert!(matches!(
         QueueName::new("x".repeat(129)),
         Err(NameError::TooLong {

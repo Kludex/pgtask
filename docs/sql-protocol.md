@@ -12,15 +12,17 @@ Enqueue is the one call your application code makes most, and the only one you s
 ```sql
 SELECT *
 FROM pgtask.enqueue(
-    task_name => 'send_email',
-    handler_version => 1,
-    payload => '{"user_id":"018f..."}'::jsonb,
-    queue_name => 'notifications',
-    run_at => transaction_timestamp(),
-    priority => 0,
-    max_attempts => 5,
-    idempotency_key => 'welcome:018f...',
-    headers => '{"traceparent":"00-..."}'::jsonb
+    p_task_name => 'send_email',
+    p_payload => '{"user_id":"018f..."}'::jsonb,
+    p_queue_name => 'notifications',
+    p_handler_version => 1,
+    p_run_at => transaction_timestamp(),
+    p_priority => 0,
+    p_max_attempts => 5,
+    p_idempotency_key => 'welcome:018f...',
+    p_headers => '{"traceparent":"00-..."}'::jsonb,
+    p_concurrency_key => 'provider:resend',
+    p_concurrency_limit => 10
 );
 ```
 
@@ -62,6 +64,11 @@ Selects with `FOR NO KEY UPDATE ... SKIP LOCKED`, filters to the capabilities yo
 the retry policy, and returns tasks stamped with a fresh lease token.
 
 Pass only what you can actually run. Tasks you do not declare stay `pending` rather than failing.
+
+Tasks with a `concurrency_key` are capped across every worker on the queue. The effective limit is the smaller of the
+task's `concurrency_limit` and any queue limit configured via `pgtask.put_concurrency_limit(queue_name, concurrency_key,
+max_concurrent)`. Only `running` (leased) tasks count toward the limit; suspended, waiting, and terminal tasks release
+their slot and notify the queue's ready shard. Saturated keys are skipped so other tasks continue to be claimed.
 
 ## Lease-owned transitions
 
