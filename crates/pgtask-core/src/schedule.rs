@@ -215,154 +215,32 @@ fn interval_milliseconds(every: Duration) -> Result<i64, ScheduleError> {
     i64::try_from(every.as_millis()).map_err(|_| ScheduleError::IntervalOutOfRange)
 }
 
-/// The range and names of each of the six cron fields, seconds first.
-const CRON_FIELDS: [(u16, u16, &[&str]); 6] = [
-    (0, 59, &[]),
-    (0, 59, &[]),
-    (0, 23, &[]),
-    (1, 31, &[]),
-    (
-        1,
-        12,
-        &[
-            "january",
-            "february",
-            "march",
-            "april",
-            "may",
-            "june",
-            "july",
-            "august",
-            "september",
-            "october",
-            "november",
-            "december",
-        ],
-    ),
-    (
-        1,
-        7,
-        &[
-            "sunday",
-            "monday",
-            "tuesday",
-            "wednesday",
-            "thursday",
-            "friday",
-            "saturday",
-        ],
-    ),
-];
-const CRON_DAY: usize = 3;
-const CRON_WEEKDAY: usize = 5;
-
 fn parse_cron(expression: &str) -> Result<Cron, ScheduleError> {
+    let fields: Vec<_> = expression.split_whitespace().collect();
+    if fields.len() != 6 {
+        return Err(ScheduleError::InvalidCronFieldCount);
+    }
     let invalid = || ScheduleError::InvalidCron(expression.to_owned());
-    let mut fields: [&str; 6] = expression
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| ScheduleError::InvalidCronFieldCount)?;
-    let joined;
-    if let Some(index) = split_cron_field(&fields) {
-        joined = format!("{}{}", fields[index], fields[index + 1]);
-        fields[index] = &joined;
-        fields[index + 1..].rotate_left(1);
-        fields[CRON_WEEKDAY] = "*";
+    // A field written with a space inside, such as `1, 2`, arrives as two fields. Croner skips an
+    // empty list item, so it would accept them and run at other times than the field asked for.
+    let operator = |ch: char| matches!(ch, ',' | '-' | '/');
+    if fields
+        .iter()
+        .any(|field| field.starts_with(operator) || field.ends_with(operator) || field.contains(",,"))
+    {
+        return Err(invalid());
     }
-    let mut normalized = Vec::with_capacity(fields.len());
-    for (index, (field, (min, max, names))) in fields.into_iter().zip(CRON_FIELDS).enumerate() {
-        // Only the two day fields accept `?`.
-        let field = if matches!(index, CRON_DAY | CRON_WEEKDAY) {
-            field.replace('?', "*")
-        } else {
-            field.to_owned()
-        };
-        normalized.push(normalize_cron_field(&field, min, max, names).ok_or_else(invalid)?);
-    }
-    // Keep the original UTC dialect: Sunday is 1, both day fields must match,
-    // and the implicit year field spans 1970 through 2100.
+    // Keep the original UTC dialect: Sunday is 1, both day fields must match, `5/15` steps from 5
+    // to the end of its field, and the implicit year field spans 1970 through 2100.
     CronParser::builder()
         .seconds(Seconds::Required)
         .year(Year::Required)
         .alternative_weekdays(true)
         .dom_and_dow(true)
+        .sloppy_ranges(true)
         .build()
-        .parse(&format!("{} 1970-2100", normalized.join(" ")))
+        .parse(&format!("{} 1970-2100", fields.join(" ")))
         .map_err(|_| invalid())
-}
-
-/// Finds a field the old parser read across a space, such as `1, 2` or `1 /2`.
-///
-/// It allowed whitespace around numbers and names, then used its appended year
-/// wildcard as the weekday, so the caller does the same.
-fn split_cron_field(fields: &[&str; 6]) -> Option<usize> {
-    let operator = |ch: char| matches!(ch, ',' | '-' | '/');
-    let word = |ch: char| ch.is_ascii_alphanumeric();
-    fields.windows(2).position(|pair| {
-        (pair[0].ends_with(word) && pair[1].starts_with(operator))
-            || (pair[0].ends_with(operator) && pair[1].starts_with(word))
-    })
-}
-
-fn normalize_cron_field(field: &str, min: u16, max: u16, names: &[&str]) -> Option<String> {
-    let number = |value: &str| {
-        let ordinal = value.parse::<u16>().ok()?;
-        (value.bytes().all(|byte| byte.is_ascii_digit()) && (min..=max).contains(&ordinal)).then_some(ordinal)
-    };
-    let name = |value: &str| {
-        let value = match value.to_ascii_lowercase().as_str() {
-            "tues" => "tue",
-            "thurs" => "thu",
-            _ => value,
-        };
-        names.iter().zip(1..).find_map(|(full, ordinal)| {
-            (value.eq_ignore_ascii_case(full) || value.eq_ignore_ascii_case(&full[..3])).then_some(ordinal)
-        })
-    };
-    field
-        .split(',')
-        .map(|item| {
-            let (range, step) = match item.split_once('/') {
-                Some((range, step)) => {
-                    if !step.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return None;
-                    }
-                    let step = step.parse::<u16>().ok()?;
-                    if !(1..=max).contains(&step) {
-                        return None;
-                    }
-                    (range, Some(step))
-                }
-                None => (item, None),
-            };
-            let (start, end) = if range == "*" {
-                return Some(step.map_or_else(|| "*".to_owned(), |step| format!("*/{step}")));
-            } else if let Some((start, end)) = range.split_once('-') {
-                let bounds = || Some((number(start)?, number(end)?));
-                bounds().or_else(|| Some((name(start)?, name(end)?)))?
-            } else if let Some(step) = step {
-                return Some(format!("{}-{max}/{step}", number(range)?));
-            } else {
-                return Some(number(range).or_else(|| name(range))?.to_string());
-            };
-            if start > end {
-                return None;
-            }
-            Some(match step {
-                Some(step) => format!("{start}-{end}/{step}"),
-                None => format!("{start}-{end}"),
-            })
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|items| {
-            // A bare wildcard covers the field, but validate the rest of the list too.
-            if items.iter().any(|item| item == "*") {
-                "*".to_owned()
-            } else {
-                items.join(",")
-            }
-        })
 }
 
 fn next_cron(schedule: &Cron, after: OffsetDateTime) -> Result<OffsetDateTime, ScheduleError> {

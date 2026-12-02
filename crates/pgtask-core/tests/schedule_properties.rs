@@ -63,7 +63,7 @@ fn any_policy() -> impl Strategy<Value = MisfirePolicy> {
 }
 
 /// A few real cron expressions rather than generated gibberish; the parser is
-/// the `cron` crate's problem, the arithmetic around it is ours.
+/// Croner's problem, the arithmetic around it is ours.
 fn any_cron() -> impl Strategy<Value = String> {
     prop_oneof![
         Just("0 * * * * *".to_owned()),    // every minute

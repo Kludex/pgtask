@@ -75,6 +75,10 @@ second outage.
 
 Schedules use six-field UTC cron expressions. Named time zones are deliberately not supported yet.
 
+The fields are second, minute, hour, day of month, month, and day of week. Sunday is `1`. When both day fields are set,
+both must match. Months and weekdays also take their three-letter names, and `5/15` starts at 5 and steps to the end of
+its field.
+
 The reason is that a local-time schedule is ambiguous twice a year. During a fall-back transition, 01:30 happens twice;
 during spring-forward, it never happens. Every scheduler that supports named zones has to pick an answer, and the answer
 is rarely what the user assumed. Rather than guess, `pgtask` requires you to be explicit in UTC until the behaviour is

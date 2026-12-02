@@ -124,21 +124,53 @@ fn stored_cron_expressions_keep_their_existing_utc_meaning() {
         Err(ScheduleError::NoFutureOccurrence)
     ));
 
-    // The old parser accepted a wildcard inside a list and a space beside a number.
+    // A lone start with a step runs to the end of its field, `?` stands for `*` in the day fields,
+    // and months and weekdays take their three-letter names.
     for (expression, expected) in [
-        ("0 0 0 * * ?,1", datetime!(2026-01-02 00:00:00 UTC)),
-        ("1, 0 0 * * *", datetime!(2026-01-01 00:00:01 UTC)),
-        ("0 0 0 /5 * *", datetime!(2026-01-01 05:00:00 UTC)),
+        ("0 5/15 * * * *", datetime!(2026-01-01 00:05:00 UTC)),
+        ("0 50/15 * * * *", datetime!(2026-01-01 00:50:00 UTC)),
+        ("0 0 12 ? JAN-mar Mon", datetime!(2026-01-05 12:00:00 UTC)),
     ] {
         let schedule = ScheduleDefinition::cron(expression).unwrap();
         assert_eq!(schedule.next_after(after).unwrap(), expected, "{expression}");
     }
+    let schedule = ScheduleDefinition::cron("0 50/15 * * * *").unwrap();
+    assert_eq!(
+        schedule.next_after(datetime!(2026-01-01 00:50:00 UTC)).unwrap(),
+        datetime!(2026-01-01 01:50:00 UTC)
+    );
 
-    for expression in ["0 0 0 * * 0", "0 0 0 * * SAT-SUN", "0 */0 * * * *"] {
-        assert!(matches!(
-            ScheduleDefinition::cron(expression),
-            Err(ScheduleError::InvalidCron(_))
-        ));
+    for expression in ["0 0 0 * * 0", "0 0 0 * * 8", "0 */0 * * * *", "0 ? * * * *"] {
+        assert!(
+            matches!(ScheduleDefinition::cron(expression), Err(ScheduleError::InvalidCron(_))),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn spellings_only_the_old_parser_accepted_are_refused() {
+    for expression in [
+        // A full name, and the two longer abbreviations.
+        "0 0 0 * january *",
+        "0 0 0 * * monday",
+        "0 0 0 * * tues",
+        "0 0 0 * * thurs",
+        // A wildcard inside a list.
+        "0 0 1,* * * *",
+        "0 0 0 * * ?,1",
+        // A space inside a field. The old parser joined the halves; read as two fields they would
+        // be valid and mean something else.
+        "1, 0 0 * * *",
+        "0 0 1 ,2 * *",
+        "0 0 0 /5 * *",
+        "0 0 1- 5 * *",
+        "0 0 0 1,,15 * *",
+    ] {
+        assert!(
+            matches!(ScheduleDefinition::cron(expression), Err(ScheduleError::InvalidCron(_))),
+            "{expression}"
+        );
     }
 }
 
