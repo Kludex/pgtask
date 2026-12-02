@@ -208,9 +208,6 @@ table checkpoints
 table concurrency_limits
   grants: {owner}=arwdDxtm/{owner}
 
-table concurrency_slots
-  grants: {owner}=arwdDxtm/{owner}
-
 table handler_policies
   grants: {owner}=arwdDxtm/{owner}
 

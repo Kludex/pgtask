@@ -6,9 +6,9 @@
 -- set). At most that many tasks with the same (queue_name, concurrency_key) are in state = 'running'
 -- (leased) at once. Waiting, pending, and terminal tasks do not hold a slot.
 --
--- A counter row in pgtask.concurrency_keys tracks the running count for each active
--- (queue_name, concurrency_key) pair. Locking that counter row in claim() serializes concurrent
--- claims for the same key across workers without blocking other keys or unkeyed tasks.
+-- Concurrent claims serialize per (queue_name, concurrency_key) with transaction-scoped advisory
+-- locks (pg_try_advisory_xact_lock). That leaves no counter table to bloat on high-cardinality
+-- keys, never blocks unrelated keys, and never deadlocks across workers.
 
 ALTER TABLE pgtask.tasks
     ADD COLUMN concurrency_key text CHECK (
@@ -34,17 +34,6 @@ CREATE TABLE pgtask.concurrency_limits (
     max_concurrent integer NOT NULL CHECK (max_concurrent > 0),
     created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT statement_timestamp(),
-    PRIMARY KEY (queue_name, concurrency_key)
-);
-
--- Lock table for serializing concurrent claims on the same (queue_name, concurrency_key).
--- Only claim() locks and updates rows here, always in sorted concurrency_key order, so it cannot
--- deadlock with task completion, failure, suspension, or recovery.
-CREATE TABLE pgtask.concurrency_slots (
-    queue_name text NOT NULL REFERENCES pgtask.queues (name) ON DELETE CASCADE,
-    concurrency_key text NOT NULL CHECK (
-        concurrency_key <> '' AND octet_length(concurrency_key) <= 255
-    ),
     PRIMARY KEY (queue_name, concurrency_key)
 );
 
@@ -415,11 +404,13 @@ $$;
 
 -- Enforce per-key concurrency limits at claim time.
 --
--- For queues with pending keyed tasks, claim() inserts any missing counter rows into
--- pgtask.concurrency_slots and locks all slot rows for keys with due pending tasks in
--- deterministic concurrency_key order. That serializes concurrent workers claiming the same key
--- without deadlocking across multiple keys. Unkeyed queues take the single-statement fast path and
--- never touch concurrency_slots.
+-- Unkeyed queues stay on the single-statement fast path. When pending keyed tasks exist, each
+-- candidate key that has an effective limit is serialized with pg_try_advisory_xact_lock on
+-- (queue_name, concurrency_key) so two workers cannot both take the last slot, unrelated keys
+-- never block each other, and no lock ordering deadlock is possible. If another worker currently
+-- holds a key's advisory lock, this claim skips that key and moves on; if a key was skipped due to
+-- contention and the batch came up short, the queue's ready shard is notified so a free worker
+-- picks up any remaining slot once that transaction commits.
 CREATE OR REPLACE FUNCTION pgtask.claim(
     p_queue_name text,
     p_worker_id uuid,
@@ -447,9 +438,10 @@ DECLARE
     v_remaining integer;
     v_has_starved boolean := false;
     v_starved_id uuid;
-    v_locked_keys text[] := ARRAY[]::text[];
     v_key_counts jsonb := '{}'::jsonb;
-    v_key_pos integer;
+    v_skipped_keys text[] := ARRAY[]::text[];
+    v_contended boolean := false;
+    v_lock_key bigint;
 BEGIN
     IF p_limit IS NULL OR p_limit <= 0 THEN
         RETURN;
@@ -465,7 +457,7 @@ BEGIN
     END IF;
 
     -- Fast path: if there are no pending keyed tasks for this queue, run the single-statement SQL
-    -- claim without touching concurrency_slots at all.
+    -- claim without acquiring any advisory locks.
     IF NOT EXISTS (
         SELECT 1
         FROM pgtask.tasks
@@ -579,55 +571,6 @@ BEGIN
         RETURN;
     END IF;
 
-    -- Keyed path: ensure slot rows exist for keys with currently pending due tasks and lock them
-    -- in deterministic key order to prevent deadlocks between concurrent workers claiming multiple
-    -- keys in the same batch. Only claim() ever locks concurrency_slots, so it cannot deadlock with
-    -- completions, failures, suspensions, or recovery.
-    INSERT INTO pgtask.concurrency_slots (queue_name, concurrency_key)
-    SELECT p_queue_name, keys.concurrency_key
-    FROM (
-        SELECT DISTINCT tasks.concurrency_key
-        FROM pgtask.tasks
-        WHERE tasks.queue_name = p_queue_name
-            AND tasks.state = 'pending'
-            AND tasks.run_at <= statement_timestamp()
-            AND tasks.concurrency_key IS NOT NULL
-        ORDER BY tasks.concurrency_key
-    ) AS keys
-    ON CONFLICT (queue_name, concurrency_key) DO NOTHING;
-
-    SELECT COALESCE(array_agg(locked.concurrency_key ORDER BY locked.concurrency_key), ARRAY[]::text[])
-    INTO v_locked_keys
-    FROM (
-        SELECT concurrency_slots.concurrency_key
-        FROM pgtask.concurrency_slots
-        WHERE concurrency_slots.queue_name = p_queue_name
-            AND concurrency_slots.concurrency_key IN (
-                SELECT DISTINCT tasks.concurrency_key
-                FROM pgtask.tasks
-                WHERE tasks.queue_name = p_queue_name
-                    AND tasks.state = 'pending'
-                    AND tasks.run_at <= statement_timestamp()
-                    AND tasks.concurrency_key IS NOT NULL
-            )
-        ORDER BY concurrency_slots.concurrency_key
-        FOR UPDATE
-    ) AS locked;
-
-    -- Snapshot live running counts for all locked keys in one indexed query while holding the
-    -- slot locks. Any other claimer for the same key blocks on the slot lock above until this
-    -- transaction commits its UPDATE to state = 'running'.
-    SELECT COALESCE(jsonb_object_agg(counts.concurrency_key, counts.running_count), '{}'::jsonb)
-    INTO v_key_counts
-    FROM (
-        SELECT running.concurrency_key, count(*)::integer AS running_count
-        FROM pgtask.tasks AS running
-        WHERE running.queue_name = p_queue_name
-            AND running.state = 'running'
-            AND running.concurrency_key = ANY(v_locked_keys)
-        GROUP BY running.concurrency_key
-    ) AS counts;
-
     v_remaining := p_limit;
 
     -- 1. At most one starved task that has an available concurrency slot.
@@ -663,19 +606,53 @@ BEGIN
                 WHERE handlers.task_name = tasks.task_name
                     AND handlers.handler_version = tasks.handler_version
             )
-            AND (
-                tasks.concurrency_key IS NULL
-                OR LEAST(tasks.concurrency_limit, concurrency_limits.max_concurrent) IS NULL
-                OR (
-                    tasks.concurrency_key = ANY(v_locked_keys)
-                    AND COALESCE((v_key_counts ->> tasks.concurrency_key)::integer, 0)
-                        < LEAST(tasks.concurrency_limit, concurrency_limits.max_concurrent)
-                )
-            )
         ORDER BY tasks.run_at, tasks.id
         FOR NO KEY UPDATE OF tasks SKIP LOCKED
-        LIMIT 1
     LOOP
+        IF v_candidate.concurrency_key IS NOT NULL THEN
+            v_effective_limit := LEAST(v_candidate.concurrency_limit, v_candidate.queue_limit);
+            IF v_effective_limit IS NOT NULL THEN
+                IF v_candidate.concurrency_key = ANY(v_skipped_keys) THEN
+                    CONTINUE;
+                END IF;
+                IF NOT (v_key_counts ? v_candidate.concurrency_key) THEN
+                    v_lock_key := hashtextextended(
+                        'pgtask.concurrency.' || p_queue_name || ':' || v_candidate.concurrency_key,
+                        0
+                    );
+                    IF NOT pg_try_advisory_xact_lock(v_lock_key) THEN
+                        v_skipped_keys := array_append(v_skipped_keys, v_candidate.concurrency_key);
+                        v_contended := true;
+                        CONTINUE;
+                    END IF;
+                    SELECT count(*)::integer
+                    INTO v_running
+                    FROM pgtask.tasks AS running
+                    WHERE running.queue_name = p_queue_name
+                        AND running.state = 'running'
+                        AND running.concurrency_key = v_candidate.concurrency_key;
+                    v_key_counts := jsonb_set(
+                        v_key_counts,
+                        ARRAY[v_candidate.concurrency_key],
+                        to_jsonb(v_running),
+                        true
+                    );
+                ELSE
+                    v_running := (v_key_counts ->> v_candidate.concurrency_key)::integer;
+                END IF;
+
+                IF v_running >= v_effective_limit THEN
+                    CONTINUE;
+                END IF;
+                v_key_counts := jsonb_set(
+                    v_key_counts,
+                    ARRAY[v_candidate.concurrency_key],
+                    to_jsonb(v_running + 1),
+                    true
+                );
+            END IF;
+        END IF;
+
         v_starved_id := v_candidate.id;
         v_has_starved := true;
         v_claimed_ids := array_append(v_claimed_ids, v_candidate.id);
@@ -685,14 +662,10 @@ BEGIN
         v_claimed_retry_factors := array_append(v_claimed_retry_factors, v_candidate.retry_factor);
         v_claimed_retry_max := array_append(v_claimed_retry_max, v_candidate.retry_max_delay_milliseconds);
         v_remaining := v_remaining - 1;
-
-        IF v_candidate.concurrency_key IS NOT NULL THEN
-            v_running := COALESCE((v_key_counts ->> v_candidate.concurrency_key)::integer, 0) + 1;
-            v_key_counts := jsonb_set(v_key_counts, ARRAY[v_candidate.concurrency_key], to_jsonb(v_running), true);
-        END IF;
+        EXIT;
     END LOOP;
 
-    -- 2. Priority candidates, respecting per-key limits dynamically as each task is picked.
+    -- 2. Priority candidates, acquiring per-key advisory locks lazily as keys are encountered.
     IF v_remaining > 0 THEN
         FOR v_candidate IN
             SELECT
@@ -726,26 +699,41 @@ BEGIN
                     WHERE handlers.task_name = tasks.task_name
                         AND handlers.handler_version = tasks.handler_version
                 )
-                AND (
-                    tasks.concurrency_key IS NULL
-                    OR LEAST(tasks.concurrency_limit, concurrency_limits.max_concurrent) IS NULL
-                    OR (
-                        tasks.concurrency_key = ANY(v_locked_keys)
-                        AND COALESCE((v_key_counts ->> tasks.concurrency_key)::integer, 0)
-                            < LEAST(tasks.concurrency_limit, concurrency_limits.max_concurrent)
-                    )
-                )
             ORDER BY tasks.priority DESC, tasks.run_at, tasks.id
             FOR NO KEY UPDATE OF tasks SKIP LOCKED
         LOOP
             IF v_candidate.concurrency_key IS NOT NULL THEN
                 v_effective_limit := LEAST(v_candidate.concurrency_limit, v_candidate.queue_limit);
                 IF v_effective_limit IS NOT NULL THEN
-                    v_key_pos := array_position(v_locked_keys, v_candidate.concurrency_key);
-                    IF v_key_pos IS NULL THEN
+                    IF v_candidate.concurrency_key = ANY(v_skipped_keys) THEN
                         CONTINUE;
                     END IF;
-                    v_running := COALESCE((v_key_counts ->> v_candidate.concurrency_key)::integer, 0);
+                    IF NOT (v_key_counts ? v_candidate.concurrency_key) THEN
+                        v_lock_key := hashtextextended(
+                            'pgtask.concurrency.' || p_queue_name || ':' || v_candidate.concurrency_key,
+                            0
+                        );
+                        IF NOT pg_try_advisory_xact_lock(v_lock_key) THEN
+                            v_skipped_keys := array_append(v_skipped_keys, v_candidate.concurrency_key);
+                            v_contended := true;
+                            CONTINUE;
+                        END IF;
+                        SELECT count(*)::integer
+                        INTO v_running
+                        FROM pgtask.tasks AS running
+                        WHERE running.queue_name = p_queue_name
+                            AND running.state = 'running'
+                            AND running.concurrency_key = v_candidate.concurrency_key;
+                        v_key_counts := jsonb_set(
+                            v_key_counts,
+                            ARRAY[v_candidate.concurrency_key],
+                            to_jsonb(v_running),
+                            true
+                        );
+                    ELSE
+                        v_running := (v_key_counts ->> v_candidate.concurrency_key)::integer;
+                    END IF;
+
                     IF v_running >= v_effective_limit THEN
                         CONTINUE;
                     END IF;
@@ -767,6 +755,13 @@ BEGIN
             v_remaining := v_remaining - 1;
             EXIT WHEN v_remaining = 0;
         END LOOP;
+    END IF;
+
+    -- If another concurrent claim held a key's advisory lock while we still had capacity, wake
+    -- workers once our transaction commits so any remaining free slots on that key are claimed
+    -- promptly rather than waiting for the poll interval.
+    IF v_contended AND v_remaining > 0 THEN
+        PERFORM pg_notify(pgtask.ready_channel(p_queue_name), p_queue_name);
     END IF;
 
     IF cardinality(v_claimed_ids) = 0 THEN
@@ -889,7 +884,6 @@ AS $$
 $$;
 
 REVOKE ALL ON TABLE pgtask.concurrency_limits FROM PUBLIC;
-REVOKE ALL ON TABLE pgtask.concurrency_slots FROM PUBLIC;
 REVOKE ALL ON TABLE pgtask.concurrency_limit_view FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgtask.notify_concurrency_slot_released() FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgtask.put_concurrency_limit(text, text, integer) FROM PUBLIC;
