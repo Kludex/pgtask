@@ -1,4 +1,4 @@
-use std::{str::FromStr, time::Duration};
+use std::{num::NonZeroU32, str::FromStr, time::Duration};
 
 use axum::{
     Router,
@@ -7,8 +7,8 @@ use axum::{
 };
 use pgtask::{
     core::{
-        EnqueueRequest, HandlerVersion, QueueConfig, QueueName, RetryPolicy, ScheduleConfig, ScheduleDefinition,
-        ScheduleName, SignalName, StepName, TaskName, WorkerId,
+        ConcurrencyKey, EnqueueRequest, HandlerVersion, QueueConfig, QueueName, RetryPolicy, ScheduleConfig,
+        ScheduleDefinition, ScheduleName, SignalName, StepName, TaskName, WorkerId,
     },
     postgres::Store,
 };
@@ -125,6 +125,13 @@ async fn seeded_application(database_url: &str) -> (Router, Store, Uuid, Uuid, U
     let task_name = TaskName::new(format!("web-task-{suffix}")).unwrap();
     let mut request = EnqueueRequest::new(task_name.clone(), json!({"unsafe": "<script>"}));
     request.queue_name = queue_name.clone();
+    let concurrency_key = ConcurrencyKey::new(format!("model/key-{suffix}")).unwrap();
+    request.concurrency_key = Some(concurrency_key.clone());
+    request.concurrency_limit = Some(NonZeroU32::new(3).unwrap());
+    store
+        .put_concurrency_limit(&queue_name, &concurrency_key, NonZeroU32::new(5).unwrap())
+        .await
+        .unwrap();
     let task_id = store.enqueue(&request).await.unwrap().task_id;
     let task = store
         .claim(
@@ -231,6 +238,7 @@ async fn observer_pages_cover_queues_tasks_schedules_workers_and_not_found() {
     let (_, queues) = response(&app, &format!("/?after={cursor}")).await;
     assert!(queues.contains("Routable"));
     assert!(queues.contains("Unroutable"));
+    assert!(queues.contains("Concurrency limits"));
     let queue_row = queues
         .split("<tr>")
         .find(|row| row.contains(&format!("<td>{queue_name}</td>")))
@@ -239,10 +247,44 @@ async fn observer_pages_cover_queues_tasks_schedules_workers_and_not_found() {
     let (_, tasks) = response(&app, "/tasks?query=%3Cscript%3E").await;
     assert!(tasks.contains("&lt;script&gt;"));
     assert!(!tasks.contains("value=\"<script>\""));
+    let (_, tasks_by_key) = response(&app, "/tasks?query=model%2Fkey-").await;
+    assert!(tasks_by_key.contains(&task_id.to_string()));
+    assert!(tasks_by_key.contains("(max 3)"));
+    let suffix = Uuid::new_v4();
+    let key_only = ConcurrencyKey::new(format!("key-only-{suffix}")).unwrap();
+    let mut key_only_req = EnqueueRequest::new(TaskName::new(format!("web-key-only-{suffix}")).unwrap(), json!({}));
+    key_only_req.queue_name = QueueName::new(queue_name.clone()).unwrap();
+    key_only_req.concurrency_key = Some(key_only.clone());
+    store.enqueue(&key_only_req).await.unwrap();
+    let mut task_cap_req = EnqueueRequest::new(TaskName::new(format!("web-task-cap-{suffix}")).unwrap(), json!({}));
+    task_cap_req.queue_name = QueueName::new(queue_name.clone()).unwrap();
+    task_cap_req.concurrency_key = Some(ConcurrencyKey::new(format!("task-cap-{suffix}")).unwrap());
+    task_cap_req.concurrency_limit = Some(NonZeroU32::new(2).unwrap());
+    store.enqueue(&task_cap_req).await.unwrap();
+    let queue_cap_key = ConcurrencyKey::new(format!("queue-cap-{suffix}")).unwrap();
+    store
+        .put_concurrency_limit(
+            &QueueName::new(queue_name.clone()).unwrap(),
+            &queue_cap_key,
+            NonZeroU32::new(4).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut queue_cap_req = EnqueueRequest::new(TaskName::new(format!("web-queue-cap-{suffix}")).unwrap(), json!({}));
+    queue_cap_req.queue_name = QueueName::new(queue_name.clone()).unwrap();
+    queue_cap_req.concurrency_key = Some(queue_cap_key);
+    store.enqueue(&queue_cap_req).await.unwrap();
+    let (_, all_tasks) = response(&app, "/tasks").await;
+    assert!(all_tasks.contains(&format!("<code>{key_only}</code>")));
+    assert!(all_tasks.contains("(max 2)"));
+    assert!(all_tasks.contains("(max 4)"));
     let (_, task) = response(&app, &format!("/tasks/{task_id}")).await;
     assert!(task.contains("&lt;script&gt;"));
     assert!(task.contains("render"));
     assert!(task.contains("audit"));
+    assert!(task.contains("Concurrency:"));
+    assert!(task.contains("task limit 3"));
+    assert!(task.contains("queue limit 5"));
     let (_, schedule) = response(&app, &format!("/schedules/{schedule_id}")).await;
     assert!(schedule.contains("web-schedule"));
     let (_, worker) = response(&app, &format!("/workers/{worker_id}")).await;
@@ -407,7 +449,8 @@ async fn application_runs_with_a_role_that_can_only_read_observer_views() {
         "GRANT SELECT ON \
          pgtask.queue_overview, pgtask.task_view, pgtask.attempt_view, pgtask.worker_view, \
          pgtask.worker_capability_view, pgtask.checkpoint_view, pgtask.schedule_view, \
-         pgtask.schedule_occurrence_view, pgtask.signal_view, pgtask.administrator_audit_view TO {role}"
+         pgtask.schedule_occurrence_view, pgtask.signal_view, pgtask.administrator_audit_view, \
+         pgtask.concurrency_limit_view, pgtask.task_concurrency_view TO {role}"
     )))
     .execute(&admin)
     .await

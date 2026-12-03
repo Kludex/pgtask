@@ -4,7 +4,8 @@ use html_escape::{encode_double_quoted_attribute, encode_text};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339, macros::format_description};
 
 use crate::model::{
-    Dashboard, QueueSummary, ScheduleDetail, ScheduleSummary, TaskDetail, TaskSummary, WorkerDetail, WorkerSummary,
+    ConcurrencyLimitSummary, Dashboard, QueueSummary, ScheduleDetail, ScheduleSummary, TaskDetail, TaskSummary,
+    WorkerDetail, WorkerSummary,
 };
 
 const STYLE: &str = "body{font:15px system-ui;max-width:1200px;margin:0 auto;padding:24px;color:#17202a}\
@@ -36,6 +37,39 @@ fn time(value: OffsetDateTime) -> String {
 
 fn optional_time(value: Option<OffsetDateTime>) -> String {
     value.map_or_else(|| "-".to_owned(), time)
+}
+
+fn format_concurrency(key: Option<&str>, task_limit: Option<i32>, queue_limit: Option<i32>) -> String {
+    let Some(key) = key else {
+        return "-".to_owned();
+    };
+    let effective = match (task_limit, queue_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match effective {
+        Some(limit) => format!("<code>{}</code> (max {limit})", encode_text(key)),
+        None => format!("<code>{}</code>", encode_text(key)),
+    }
+}
+
+fn concurrency_limit_rows(limits: &[ConcurrencyLimitSummary]) -> String {
+    let mut rows = String::new();
+    for limit in limits {
+        write!(
+            rows,
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}/{}</td><td>{}</td></tr>",
+            encode_text(&limit.queue_name),
+            encode_text(&limit.concurrency_key),
+            limit.running_count,
+            limit.max_concurrent,
+            time(limit.updated_at),
+        )
+        .unwrap();
+    }
+    rows
 }
 
 fn queue_rows(queues: &[QueueSummary]) -> String {
@@ -72,11 +106,16 @@ fn task_rows(tasks: &[TaskSummary]) -> String {
         write!(
             rows,
             "<tr><td><a href=\"/tasks/{}\"><code>{}</code></a></td><td>{}</td><td>{}</td>\
-             <td class=\"state\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+             <td>{}</td><td class=\"state\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             task.id,
             task.id,
             encode_text(&task.queue_name),
             encode_text(&task.task_name),
+            format_concurrency(
+                task.concurrency_key.as_deref(),
+                task.concurrency_limit,
+                task.queue_concurrency_limit,
+            ),
             encode_text(&task.state),
             task.attempt,
             time(task.created_at),
@@ -139,11 +178,20 @@ pub fn dashboard(data: &Dashboard) -> String {
             encode_double_quoted_attribute(cursor),
         )
     });
+    let limits_section = if data.concurrency_limits.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<h2>Concurrency limits</h2><table><thead><tr><th>Queue</th><th>Key</th><th>Running / Limit</th>\
+             <th>Updated</th></tr></thead><tbody>{}</tbody></table>",
+            concurrency_limit_rows(&data.concurrency_limits),
+        )
+    };
     let body = format!(
         "<h1>Queues</h1><table><thead><tr><th>Queue</th><th>Status</th><th>Pending</th><th>Ready</th>\
          <th>Routable</th><th>Unroutable</th><th>Running</th><th>Waiting</th><th>Terminal</th>\
          <th>Capacity</th><th>Starvation rescue</th></tr></thead>\
-         <tbody>{}</tbody></table>{pagination}\
+         <tbody>{}</tbody></table>{pagination}{limits_section}\
          <div class=\"grid\"><div class=\"card\"><h2>Recent tasks</h2><p>{} visible</p><a href=\"/tasks\">Inspect tasks</a></div>\
          <div class=\"card\"><h2>Schedules</h2><p>{} configured</p><a href=\"/schedules\">Inspect schedules</a></div>\
          <div class=\"card\"><h2>Workers</h2><p>{} registered</p><a href=\"/workers\">Inspect workers</a></div></div>",
@@ -159,8 +207,8 @@ pub fn tasks(tasks: &[TaskSummary], query: Option<&str>) -> String {
     let query = encode_double_quoted_attribute(query.unwrap_or_default());
     let body = format!(
         "<h1>Tasks</h1><form method=\"get\"><input name=\"query\" value=\"{query}\" \
-         placeholder=\"Task name or task ID\"><button type=\"submit\">Search</button></form>\
-         <table><thead><tr><th>ID</th><th>Queue</th><th>Task</th><th>State</th><th>Attempt</th>\
+         placeholder=\"Task name, concurrency key, or task ID\"><button type=\"submit\">Search</button></form>\
+         <table><thead><tr><th>ID</th><th>Queue</th><th>Task</th><th>Concurrency</th><th>State</th><th>Attempt</th>\
          <th>Created</th><th>Completed</th></tr></thead><tbody>{}</tbody></table>",
         task_rows(tasks),
     );
@@ -230,9 +278,19 @@ pub fn task(task: &TaskDetail, administrator: bool) -> String {
     } else {
         String::new()
     };
+    let concurrency = task.concurrency_key.as_deref().map_or_else(String::new, |key| {
+        let mut details = vec![format!("key <code>{}</code>", encode_text(key))];
+        if let Some(limit) = task.concurrency_limit {
+            details.push(format!("task limit {limit}"));
+        }
+        if let Some(limit) = task.queue_concurrency_limit {
+            details.push(format!("queue limit {limit}"));
+        }
+        format!("<p class=\"muted\">Concurrency: {}</p>", details.join(" - "))
+    });
     let body = format!(
         "<h1><code>{}</code></h1><p><strong>{}</strong> on {} - {} v{} - attempt {}/{} - {parent}</p>\
-         <p class=\"muted\">Run {} - created {} - completed {}</p><h2>Payload</h2><pre>{}</pre>\
+         <p class=\"muted\">Run {} - created {} - completed {}</p>{concurrency}<h2>Payload</h2><pre>{}</pre>\
          <h2>Result</h2><pre>{}</pre><h2>Error</h2><pre>{}</pre>\
          <h2>Attempts</h2><table><tr><th>Attempt</th><th>State</th><th>Started</th><th>Finished</th><th>Error</th></tr>{attempt_rows}</table>\
          <h2>Checkpoints</h2><table><tr><th>Step</th><th>Occurrence</th><th>Value</th><th>Created</th></tr>{checkpoint_rows}</table>\

@@ -45,12 +45,46 @@ impl QueueSummary {
 }
 
 #[derive(FromRow)]
+pub struct ConcurrencyLimitSummary {
+    pub queue_name: String,
+    pub concurrency_key: String,
+    pub max_concurrent: i32,
+    pub running_count: i64,
+    pub updated_at: OffsetDateTime,
+}
+
+impl ConcurrencyLimitSummary {
+    async fn page(pool: &PgPool) -> Result<Vec<Self>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT limits.queue_name, limits.concurrency_key, limits.max_concurrent, \
+             count(running.task_id) AS running_count, limits.updated_at \
+             FROM pgtask.concurrency_limit_view AS limits \
+             LEFT JOIN pgtask.task_concurrency_view AS running \
+                 ON running.queue_name = limits.queue_name \
+                 AND running.concurrency_key = limits.concurrency_key \
+                 AND EXISTS ( \
+                     SELECT 1 FROM pgtask.task_view AS t \
+                     WHERE t.id = running.task_id AND t.state = 'running' \
+                 ) \
+             GROUP BY limits.queue_name, limits.concurrency_key, limits.max_concurrent, limits.updated_at \
+             ORDER BY limits.queue_name, limits.concurrency_key \
+             LIMIT 100",
+        )
+        .fetch_all(pool)
+        .await
+    }
+}
+
+#[derive(FromRow)]
 pub struct TaskSummary {
     pub id: Uuid,
     pub queue_name: String,
     pub task_name: String,
     pub state: String,
     pub attempt: i32,
+    pub concurrency_key: Option<String>,
+    pub concurrency_limit: Option<i32>,
+    pub queue_concurrency_limit: Option<i32>,
     pub created_at: OffsetDateTime,
     pub completed_at: Option<OffsetDateTime>,
 }
@@ -58,10 +92,14 @@ pub struct TaskSummary {
 impl TaskSummary {
     pub async fn search(pool: &PgPool, query: Option<&str>) -> Result<Vec<Self>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT id, queue_name, task_name, state, attempt, created_at, completed_at \
-             FROM pgtask.task_view \
-             WHERE $1::text IS NULL OR task_name ILIKE '%' || $1 || '%' OR id::text = $1 \
-             ORDER BY created_at DESC LIMIT 100",
+            "SELECT task.id, task.queue_name, task.task_name, task.state, task.attempt, \
+             concurrency.concurrency_key, concurrency.concurrency_limit, concurrency.queue_concurrency_limit, \
+             task.created_at, task.completed_at \
+             FROM pgtask.task_view AS task \
+             LEFT JOIN pgtask.task_concurrency_view AS concurrency ON concurrency.task_id = task.id \
+             WHERE $1::text IS NULL OR task.task_name ILIKE '%' || $1 || '%' \
+                 OR concurrency.concurrency_key ILIKE '%' || $1 || '%' OR task.id::text = $1 \
+             ORDER BY task.created_at DESC LIMIT 100",
         )
         .bind(query)
         .fetch_all(pool)
@@ -113,6 +151,9 @@ pub struct TaskDetail {
     pub state: String,
     pub attempt: i32,
     pub max_attempts: i32,
+    pub concurrency_key: Option<String>,
+    pub concurrency_limit: Option<i32>,
+    pub queue_concurrency_limit: Option<i32>,
     pub payload: String,
     pub result: Option<String>,
     pub error: Option<String>,
@@ -132,9 +173,14 @@ pub struct TaskDetail {
 impl TaskDetail {
     pub async fn load(pool: &PgPool, task_id: Uuid) -> Result<Option<Self>, sqlx::Error> {
         let Some(mut task): Option<Self> = sqlx::query_as(
-            "SELECT id, parent_task_id, queue_name, task_name, handler_version, state, attempt, max_attempts, \
-             payload::text AS payload, result::text AS result, error::text AS error, run_at, created_at, completed_at \
-             FROM pgtask.task_view WHERE id = $1",
+            "SELECT task.id, task.parent_task_id, task.queue_name, task.task_name, task.handler_version, \
+             task.state, task.attempt, task.max_attempts, concurrency.concurrency_key, \
+             concurrency.concurrency_limit, concurrency.queue_concurrency_limit, \
+             task.payload::text AS payload, task.result::text AS result, task.error::text AS error, \
+             task.run_at, task.created_at, task.completed_at \
+             FROM pgtask.task_view AS task \
+             LEFT JOIN pgtask.task_concurrency_view AS concurrency ON concurrency.task_id = task.id \
+             WHERE task.id = $1",
         )
         .bind(task_id)
         .fetch_optional(pool)
@@ -340,6 +386,7 @@ impl WorkerDetail {
 
 pub struct Dashboard {
     pub queues: Page<QueueSummary, String>,
+    pub concurrency_limits: Vec<ConcurrencyLimitSummary>,
     pub tasks: Vec<TaskSummary>,
     pub schedule_count: i64,
     pub worker_count: i64,
@@ -347,14 +394,16 @@ pub struct Dashboard {
 
 impl Dashboard {
     pub async fn load(pool: &PgPool, after: Option<&str>) -> Result<Self, sqlx::Error> {
-        let (queues, tasks, schedule_count, worker_count) = tokio::try_join!(
+        let (queues, concurrency_limits, tasks, schedule_count, worker_count) = tokio::try_join!(
             QueueSummary::page(pool, after),
+            ConcurrencyLimitSummary::page(pool),
             TaskSummary::search(pool, None),
             ScheduleSummary::count(pool),
             WorkerSummary::count(pool),
         )?;
         Ok(Self {
             queues,
+            concurrency_limits,
             tasks,
             schedule_count,
             worker_count,
