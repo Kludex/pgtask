@@ -94,6 +94,28 @@ name_type!(SignalName, "signal name", MAX_TASK_NAME_BYTES);
 name_type!(StepName, "step name", MAX_TASK_NAME_BYTES);
 name_type!(TaskName, "task name", MAX_TASK_NAME_BYTES);
 
+fn validate_concurrency_key(value: &str) -> Result<(), NameError> {
+    if value.is_empty() {
+        return Err(NameError::Empty {
+            kind: "concurrency key",
+        });
+    }
+    if value.len() > MAX_CONCURRENCY_KEY_BYTES {
+        return Err(NameError::TooLong {
+            kind: "concurrency key",
+            maximum: MAX_CONCURRENCY_KEY_BYTES,
+            actual: value.len(),
+        });
+    }
+    if value.contains('\0') {
+        return Err(NameError::UnsupportedCharacter {
+            kind: "concurrency key",
+            character: '\0',
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ConcurrencyKey(String);
@@ -101,24 +123,7 @@ pub struct ConcurrencyKey(String);
 impl ConcurrencyKey {
     pub fn new(value: impl Into<String>) -> Result<Self, NameError> {
         let value = value.into();
-        if value.is_empty() {
-            return Err(NameError::Empty {
-                kind: "concurrency key",
-            });
-        }
-        if value.len() > MAX_CONCURRENCY_KEY_BYTES {
-            return Err(NameError::TooLong {
-                kind: "concurrency key",
-                maximum: MAX_CONCURRENCY_KEY_BYTES,
-                actual: value.len(),
-            });
-        }
-        if value.contains('\0') {
-            return Err(NameError::UnsupportedCharacter {
-                kind: "concurrency key",
-                character: '\0',
-            });
-        }
+        validate_concurrency_key(&value)?;
         Ok(Self(value))
     }
 

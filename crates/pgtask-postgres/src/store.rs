@@ -1202,57 +1202,8 @@ impl Store {
     }
 
     pub async fn enqueue(&self, request: &EnqueueRequest) -> Result<EnqueueResult, PostgresError> {
-        Self::validate_request(request)?;
-        let handler_version =
-            i32::try_from(request.handler_version.get()).map_err(|_| PostgresError::InvalidHandlerVersion)?;
-        let concurrency_limit = request
-            .concurrency_limit
-            .map(|limit| i32::try_from(limit.get()).map_err(|_| PostgresError::InvalidConcurrencyLimit))
-            .transpose()?;
-        let span = info_span!(
-            "pgtask.enqueue",
-            otel.kind = "producer",
-            pgtask.task.name = %request.task_name,
-            pgtask.queue.name = %request.queue_name,
-        );
-        let headers = pgtask_otel::inject_span_context(&request.headers, &span);
-        let row: EnqueueRow = if let Some(concurrency_key) = &request.concurrency_key {
-            sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
-                .bind(request.task_name.as_str())
-                .bind(&request.payload)
-                .bind(request.queue_name.as_str())
-                .bind(handler_version)
-                .bind(request.run_at)
-                .bind(request.priority)
-                .bind(i32::from(request.max_attempts))
-                .bind(&request.idempotency_key)
-                .bind(Value::Object(headers))
-                .bind(concurrency_key.as_str())
-                .bind(concurrency_limit)
-                .fetch_one(&self.pool)
-                .instrument(span)
-                .await?
-        } else {
-            sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9)")
-                .bind(request.task_name.as_str())
-                .bind(&request.payload)
-                .bind(request.queue_name.as_str())
-                .bind(handler_version)
-                .bind(request.run_at)
-                .bind(request.priority)
-                .bind(i32::from(request.max_attempts))
-                .bind(&request.idempotency_key)
-                .bind(Value::Object(headers))
-                .fetch_one(&self.pool)
-                .instrument(span)
-                .await?
-        };
-
-        let result: EnqueueResult = row.into();
-        if result.created {
-            pgtask_otel::record_enqueued(request.queue_name.as_str(), request.task_name.as_str(), 1);
-        }
-        Ok(result)
+        let mut connection = self.pool.acquire().await?;
+        Self::enqueue_on(&mut connection, request).await
     }
 
     pub async fn spawn_task(&self, request: SpawnRequest<'_>) -> Result<Option<EnqueueResult>, PostgresError> {
@@ -1275,32 +1226,12 @@ impl Store {
             pgtask.step.occurrence = request.occurrence,
         );
         let headers = pgtask_otel::inject_span_context(&request.task.headers, &span);
-        let row: Option<EnqueueRow> = if let Some(concurrency_key) = &request.task.concurrency_key {
-            sqlx::query_as(
-                "SELECT task_id, created FROM pgtask.spawn_task($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
-            )
-            .bind(request.parent_task_id.as_uuid())
-            .bind(i32::from(request.parent_attempt))
-            .bind(request.parent_lease_token.as_uuid())
-            .bind(request.step_name.as_str())
-            .bind(parent_occurrence)
-            .bind(request.task.task_name.as_str())
-            .bind(&request.task.payload)
-            .bind(request.task.queue_name.as_str())
-            .bind(handler_version)
-            .bind(request.task.run_at)
-            .bind(request.task.priority)
-            .bind(i32::from(request.task.max_attempts))
-            .bind(Value::Object(headers))
-            .bind(concurrency_key.as_str())
-            .bind(concurrency_limit)
-            .fetch_optional(&self.pool)
-            .instrument(span)
-            .await?
+        let query = if request.task.concurrency_key.is_some() {
+            "SELECT task_id, created FROM pgtask.spawn_task($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"
         } else {
-            sqlx::query_as(
-                "SELECT task_id, created FROM pgtask.spawn_task($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-            )
+            "SELECT task_id, created FROM pgtask.spawn_task($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+        };
+        let mut statement = sqlx::query_as::<_, EnqueueRow>(query)
             .bind(request.parent_task_id.as_uuid())
             .bind(i32::from(request.parent_attempt))
             .bind(request.parent_lease_token.as_uuid())
@@ -1313,11 +1244,11 @@ impl Store {
             .bind(request.task.run_at)
             .bind(request.task.priority)
             .bind(i32::from(request.task.max_attempts))
-            .bind(Value::Object(headers))
-            .fetch_optional(&self.pool)
-            .instrument(span)
-            .await?
-        };
+            .bind(Value::Object(headers));
+        if let Some(concurrency_key) = &request.task.concurrency_key {
+            statement = statement.bind(concurrency_key.as_str()).bind(concurrency_limit);
+        }
+        let row = statement.fetch_optional(&self.pool).instrument(span).await?;
         let result = row.map(EnqueueResult::from);
         if let Some(result) = result {
             self.wake_task_changes(request.parent_task_id);
@@ -1346,37 +1277,25 @@ impl Store {
             pgtask.queue.name = %request.queue_name,
         );
         let headers = pgtask_otel::inject_span_context(&request.headers, &span);
-        let row: EnqueueRow = if let Some(concurrency_key) = &request.concurrency_key {
-            sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
-                .bind(request.task_name.as_str())
-                .bind(&request.payload)
-                .bind(request.queue_name.as_str())
-                .bind(handler_version)
-                .bind(request.run_at)
-                .bind(request.priority)
-                .bind(i32::from(request.max_attempts))
-                .bind(&request.idempotency_key)
-                .bind(Value::Object(headers))
-                .bind(concurrency_key.as_str())
-                .bind(concurrency_limit)
-                .fetch_one(connection)
-                .instrument(span)
-                .await?
+        let query = if request.concurrency_key.is_some() {
+            "SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
         } else {
-            sqlx::query_as("SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9)")
-                .bind(request.task_name.as_str())
-                .bind(&request.payload)
-                .bind(request.queue_name.as_str())
-                .bind(handler_version)
-                .bind(request.run_at)
-                .bind(request.priority)
-                .bind(i32::from(request.max_attempts))
-                .bind(&request.idempotency_key)
-                .bind(Value::Object(headers))
-                .fetch_one(connection)
-                .instrument(span)
-                .await?
+            "SELECT task_id, created FROM pgtask.enqueue($1, $2, $3, $4, $5, $6, $7, $8, $9)"
         };
+        let mut statement = sqlx::query_as::<_, EnqueueRow>(query)
+            .bind(request.task_name.as_str())
+            .bind(&request.payload)
+            .bind(request.queue_name.as_str())
+            .bind(handler_version)
+            .bind(request.run_at)
+            .bind(request.priority)
+            .bind(i32::from(request.max_attempts))
+            .bind(&request.idempotency_key)
+            .bind(Value::Object(headers));
+        if let Some(concurrency_key) = &request.concurrency_key {
+            statement = statement.bind(concurrency_key.as_str()).bind(concurrency_limit);
+        }
+        let row = statement.fetch_one(connection).instrument(span).await?;
 
         let result: EnqueueResult = row.into();
         if result.created {
@@ -1386,37 +1305,8 @@ impl Store {
     }
 
     pub async fn enqueue_many(&self, requests: &[EnqueueRequest]) -> Result<Vec<EnqueueResult>, PostgresError> {
-        for request in requests {
-            Self::validate_request(request)?;
-            i32::try_from(request.handler_version.get()).map_err(|_| PostgresError::InvalidHandlerVersion)?;
-        }
-        let span = info_span!(
-            "pgtask.enqueue_many",
-            otel.kind = "producer",
-            pgtask.task.count = requests.len()
-        );
-        let requests_with_context: Vec<_> = requests
-            .iter()
-            .cloned()
-            .map(|mut request| {
-                request.headers = pgtask_otel::inject_span_context(&request.headers, &span);
-                request
-            })
-            .collect();
-        let query = if requests.iter().any(|request| request.concurrency_key.is_some()) {
-            "SELECT request_index, task_id, created FROM pgtask.enqueue_many_keyed($1) ORDER BY request_index"
-        } else {
-            "SELECT request_index, task_id, created FROM pgtask.enqueue_many($1) ORDER BY request_index"
-        };
-        let rows: Vec<BatchEnqueueRow> = sqlx::query_as(query)
-            .bind(
-                serde_json::to_value(&requests_with_context)
-                    .map_err(|error| PostgresError::InvalidTask(error.to_string()))?,
-            )
-            .fetch_all(&self.pool)
-            .instrument(span)
-            .await?;
-        Self::batch_results(rows, requests)
+        let mut connection = self.pool.acquire().await?;
+        Self::enqueue_many_on(&mut connection, requests).await
     }
 
     pub async fn enqueue_many_on(
