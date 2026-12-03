@@ -64,6 +64,9 @@ function enqueue(p_task_name text, p_payload jsonb, p_queue_name text, p_handler
 function enqueue_many(p_tasks jsonb) -> TABLE(request_index bigint, task_id uuid, created boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_producer=X/{owner}, {owner}=X/{owner}
 
+function enqueue_many_keyed(p_tasks jsonb) -> TABLE(request_index bigint, task_id uuid, created boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: pgtask_surface_producer=X/{owner}, {owner}=X/{owner}
+
 function ensure_queue_for_task() -> trigger VOLATILE
   grants: {owner}=X/{owner}
 

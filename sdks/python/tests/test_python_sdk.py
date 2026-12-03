@@ -1124,6 +1124,11 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
                 cast(TransactionConnection, connection),
                 limited.request({"index": 99}, concurrency_limit=1),
             )
+        with pytest.raises(ValueError, match="concurrency_limit requires concurrency_key"):
+            await Client.enqueue_many_on(
+                cast(BatchTransactionConnection, connection),
+                [limited.request({"index": 99}, concurrency_limit=1)],
+            )
         async with connection.transaction():
             tx_task_id, tx_created = await Client.enqueue_on(
                 cast(TransactionConnection, connection),
@@ -1131,6 +1136,12 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
             )
             assert tx_created is True
             handles.append(client.task(tx_task_id))
+            batch_rows = await Client.enqueue_many_on(
+                cast(BatchTransactionConnection, connection),
+                [limited.request({"index": 6}, concurrency_key="openrouter/kimi-k2.6", concurrency_limit=2)],
+            )
+            assert len(batch_rows) == 1 and batch_rows[0][1] is True
+            handles.append(client.task(batch_rows[0][0]))
 
     worker_a = Worker(database_url, registry, concurrency=4, poll_interval=30.0)
     worker_b = Worker(database_url, registry, concurrency=4, poll_interval=30.0)
@@ -1145,7 +1156,7 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
 
     assert all(result is not None and result.state == "succeeded" for result in results)
     assert peak_in_flight <= 2
-    assert len(seen) == 6
+    assert len(seen) == 7
     assert all(item == ("openrouter/kimi-k2.6", 2) for item in seen)
     assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is True
     assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is False

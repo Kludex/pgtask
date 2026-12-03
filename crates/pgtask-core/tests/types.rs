@@ -56,6 +56,10 @@ fn names_validate_and_support_their_value_conversions() {
         })
     ));
     assert!(matches!(
+        ConcurrencyKey::new("bad\0key"),
+        Err(NameError::UnsupportedCharacter { character: '\0', .. })
+    ));
+    assert!(matches!(
         QueueName::new("x".repeat(129)),
         Err(NameError::TooLong {
             maximum: 128,

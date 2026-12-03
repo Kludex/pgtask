@@ -48,8 +48,12 @@ export class EnqueueRequest<Payload, Result> {
       throw new TypeError("runAt must be a valid Date");
     }
     if (options.concurrencyKey !== undefined) {
-      if (!options.concurrencyKey || Buffer.byteLength(options.concurrencyKey) > 255) {
-        throw new TypeError("concurrencyKey must be 1 to 255 bytes");
+      if (
+        !options.concurrencyKey ||
+        Buffer.byteLength(options.concurrencyKey) > 255 ||
+        options.concurrencyKey.includes("\0")
+      ) {
+        throw new TypeError("concurrencyKey must be 1 to 255 bytes without NUL");
       }
     }
     if (options.concurrencyLimit !== undefined) {

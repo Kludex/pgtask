@@ -1403,16 +1403,19 @@ impl Store {
                 request
             })
             .collect();
-        let rows: Vec<BatchEnqueueRow> = sqlx::query_as(
-            "SELECT request_index, task_id, created FROM pgtask.enqueue_many($1) ORDER BY request_index",
-        )
-        .bind(
-            serde_json::to_value(&requests_with_context)
-                .map_err(|error| PostgresError::InvalidTask(error.to_string()))?,
-        )
-        .fetch_all(&self.pool)
-        .instrument(span)
-        .await?;
+        let query = if requests.iter().any(|request| request.concurrency_key.is_some()) {
+            "SELECT request_index, task_id, created FROM pgtask.enqueue_many_keyed($1) ORDER BY request_index"
+        } else {
+            "SELECT request_index, task_id, created FROM pgtask.enqueue_many($1) ORDER BY request_index"
+        };
+        let rows: Vec<BatchEnqueueRow> = sqlx::query_as(query)
+            .bind(
+                serde_json::to_value(&requests_with_context)
+                    .map_err(|error| PostgresError::InvalidTask(error.to_string()))?,
+            )
+            .fetch_all(&self.pool)
+            .instrument(span)
+            .await?;
         Self::batch_results(rows, requests)
     }
 
@@ -1437,16 +1440,19 @@ impl Store {
                 request
             })
             .collect();
-        let rows: Vec<BatchEnqueueRow> = sqlx::query_as(
-            "SELECT request_index, task_id, created FROM pgtask.enqueue_many($1) ORDER BY request_index",
-        )
-        .bind(
-            serde_json::to_value(&requests_with_context)
-                .map_err(|error| PostgresError::InvalidTask(error.to_string()))?,
-        )
-        .fetch_all(connection)
-        .instrument(span)
-        .await?;
+        let query = if requests.iter().any(|request| request.concurrency_key.is_some()) {
+            "SELECT request_index, task_id, created FROM pgtask.enqueue_many_keyed($1) ORDER BY request_index"
+        } else {
+            "SELECT request_index, task_id, created FROM pgtask.enqueue_many($1) ORDER BY request_index"
+        };
+        let rows: Vec<BatchEnqueueRow> = sqlx::query_as(query)
+            .bind(
+                serde_json::to_value(&requests_with_context)
+                    .map_err(|error| PostgresError::InvalidTask(error.to_string()))?,
+            )
+            .fetch_all(connection)
+            .instrument(span)
+            .await?;
         Self::batch_results(rows, requests)
     }
 

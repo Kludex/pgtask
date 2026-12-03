@@ -2874,3 +2874,132 @@ async fn concurrency_limits_are_strict_under_concurrent_workers_and_spawns() {
     assert_eq!(claimed_children[0].concurrency_key, child_req.concurrency_key);
     assert_eq!(claimed_children[0].concurrency_limit, child_req.concurrency_limit);
 }
+
+#[tokio::test]
+async fn mixed_keyed_tasks_and_isolation_levels_respect_concurrency_caps() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let queue = QueueName::new(format!("conc-mixed-{}", Uuid::new_v4())).unwrap();
+    let task_name = TaskName::new("conc.mixed").unwrap();
+    let capabilities = [(task_name.clone(), HandlerVersion::default())];
+    let key = ConcurrencyKey::new("shared-key").unwrap();
+
+    // High-priority key-only task (no task-local limit) followed by a same-key task capped at 1.
+    // Claiming the first increments the key's running count to 1, so the second must not be
+    // claimed in the same batch.
+    let mut unlimited = EnqueueRequest::new(task_name.clone(), json!({"kind": "key-only"}));
+    unlimited.queue_name = queue.clone();
+    unlimited.priority = 10;
+    unlimited.concurrency_key = Some(key.clone());
+
+    let mut capped = EnqueueRequest::new(task_name.clone(), json!({"kind": "capped"}));
+    capped.queue_name = queue.clone();
+    capped.priority = 5;
+    capped.concurrency_key = Some(key.clone());
+    capped.concurrency_limit = Some(NonZeroU32::new(1).unwrap());
+
+    let mut tx = store.pool().begin().await.unwrap();
+    Store::enqueue_many_on(&mut tx, &[unlimited, capped]).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // REPEATABLE READ must be rejected when keyed tasks are due so stale snapshots cannot bypass caps.
+    let mut rr = store.pool().begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *rr)
+        .await
+        .unwrap();
+    let rr_error = sqlx::query("SELECT * FROM pgtask.claim($1, gen_random_uuid(), ARRAY[$2], ARRAY[1], 10, 30000)")
+        .bind(queue.as_str())
+        .bind(task_name.as_str())
+        .execute(&mut *rr)
+        .await
+        .unwrap_err();
+    assert_eq!(rr_error.as_database_error().unwrap().code().as_deref(), Some("0A000"));
+    rr.rollback().await.unwrap();
+
+    let claimed = store
+        .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].payload, json!({"kind": "key-only"}));
+    assert!(
+        store
+            .claim(&queue, WorkerId::new(), &capabilities, 10, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn concurrency_limit_grants_match_role_boundaries() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    configure_test_roles(&store).await;
+
+    let mut conn = store.pool().acquire().await.unwrap();
+
+    sqlx::query("SET ROLE pgtask_test_producer")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(can_execute(&mut conn, "pgtask.enqueue_many_keyed(jsonb)").await);
+    assert!(
+        can_execute(
+            &mut conn,
+            "pgtask.enqueue(text, jsonb, text, integer, timestamptz, smallint, integer, text, jsonb, text, integer)"
+        )
+        .await
+    );
+    assert!(!can_execute(&mut conn, "pgtask.put_concurrency_limit(text, text, integer)").await);
+    assert!(!can_execute(&mut conn, "pgtask.delete_concurrency_limit(text, text)").await);
+    let err = sqlx::query("SELECT count(*) FROM pgtask.concurrency_limits")
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_database_error().unwrap().code().as_deref(), Some("42501"));
+    sqlx::query("RESET ROLE").execute(&mut *conn).await.unwrap();
+
+    sqlx::query("SET ROLE pgtask_test_worker")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        can_execute(
+            &mut conn,
+            "pgtask.spawn_task(uuid, integer, uuid, text, integer, text, jsonb, text, integer, timestamptz, smallint, integer, jsonb, text, integer)"
+        )
+        .await
+    );
+    assert!(!can_execute(&mut conn, "pgtask.put_concurrency_limit(text, text, integer)").await);
+    assert!(!can_execute(&mut conn, "pgtask.delete_concurrency_limit(text, text)").await);
+    sqlx::query("RESET ROLE").execute(&mut *conn).await.unwrap();
+
+    sqlx::query("SET ROLE pgtask_test_observer")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM pgtask.concurrency_limit_view")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert!(visible >= 0);
+    assert!(!can_execute(&mut conn, "pgtask.put_concurrency_limit(text, text, integer)").await);
+    sqlx::query("RESET ROLE").execute(&mut *conn).await.unwrap();
+
+    sqlx::query("SET ROLE pgtask_test_administrator")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(can_execute(&mut conn, "pgtask.put_concurrency_limit(text, text, integer)").await);
+    assert!(can_execute(&mut conn, "pgtask.delete_concurrency_limit(text, text)").await);
+    sqlx::query("RESET ROLE").execute(&mut *conn).await.unwrap();
+}

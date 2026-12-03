@@ -193,9 +193,12 @@ export class Client {
       ...(request.concurrencyKey !== null ? { concurrency_key: request.concurrencyKey } : {}),
       ...(request.concurrencyLimit !== null ? { concurrency_limit: request.concurrencyLimit } : {}),
     }));
+    const fn = requests.some((request) => request.concurrencyKey !== null)
+      ? "pgtask.enqueue_many_keyed"
+      : "pgtask.enqueue_many";
     const result = await executor.query<BatchEnqueueRow>(
       `SELECT request_index::integer, task_id::text, created
-       FROM pgtask.enqueue_many($1::jsonb)
+       FROM ${fn}($1::jsonb)
        ORDER BY request_index`,
       [JSON.stringify(tasks)],
     );

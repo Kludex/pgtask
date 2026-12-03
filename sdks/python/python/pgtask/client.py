@@ -439,10 +439,15 @@ class Client:
     ) -> list[tuple[str, bool]]:
         from psycopg.types.json import Jsonb
 
+        has_keyed = any(request.concurrency_key is not None for request in requests)
+        for request in requests:
+            if request.concurrency_limit is not None and request.concurrency_key is None:
+                raise ValueError("concurrency_limit requires concurrency_key")
+        function = "pgtask.enqueue_many_keyed" if has_keyed else "pgtask.enqueue_many"
         cursor = await connection.execute(
-            """
+            f"""
             SELECT request_index, task_id::text, created
-            FROM pgtask.enqueue_many(%s)
+            FROM {function}(%s)
             ORDER BY request_index
             """,
             (Jsonb([_request_value(request) for request in requests]),),

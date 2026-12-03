@@ -690,16 +690,20 @@ func TestConcurrencyLimitsEnqueue(t *testing.T) {
 	}
 
 	emptyKey := ""
+	nulKey := "bad\x00key"
 	tooLongKey := strings.Repeat("x", 256)
 	validKey := "openrouter/kimi-k2.6"
 	zeroLimit := 0
+	tooLargeLimit := int(1 << 31)
 	twoLimit := 2
 
 	for _, invalid := range []pgtask.EnqueueOptions{
 		{ConcurrencyKey: &emptyKey},
+		{ConcurrencyKey: &nulKey},
 		{ConcurrencyKey: &tooLongKey},
 		{ConcurrencyLimit: &twoLimit},
 		{ConcurrencyKey: &validKey, ConcurrencyLimit: &zeroLimit},
+		{ConcurrencyKey: &validKey, ConcurrencyLimit: &tooLargeLimit},
 	} {
 		if _, err := definition.Enqueue(ctx, client, reportPayload{}, invalid); err == nil {
 			t.Fatalf("expected validation error for options %#v", invalid)

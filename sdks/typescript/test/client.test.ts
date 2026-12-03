@@ -82,6 +82,7 @@ test("task definitions validate and preserve their typed request contract", () =
     () => new EnqueueRequest("valid", null, { maxAttempts: 0 }),
     () => new EnqueueRequest("valid", null, { runAt: new Date(Number.NaN) }),
     () => new EnqueueRequest("valid", null, { concurrencyKey: "" }),
+    () => new EnqueueRequest("valid", null, { concurrencyKey: "bad\0key" }),
     () => new EnqueueRequest("valid", null, { concurrencyKey: "x".repeat(256) }),
     () => new EnqueueRequest("valid", null, { concurrencyLimit: 1 }),
     () => new EnqueueRequest("valid", null, { concurrencyKey: "key", concurrencyLimit: 0 }),

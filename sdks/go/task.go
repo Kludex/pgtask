@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -182,10 +184,14 @@ func (definition TaskDefinition[Payload, Result]) EnqueueManyOn(
 	requests []EnqueueRequest[Payload],
 ) ([]EnqueueResult, error) {
 	values := make([]enqueueRequestValue, len(requests))
+	hasKeyed := false
 	for index, request := range requests {
 		value, err := definition.requestValue(ctx, request.Payload, request.Options)
 		if err != nil {
 			return nil, err
+		}
+		if value.ConcurrencyKey != nil {
+			hasKeyed = true
 		}
 		values[index] = value
 	}
@@ -193,11 +199,11 @@ func (definition TaskDefinition[Payload, Result]) EnqueueManyOn(
 	if err != nil {
 		return nil, fmt.Errorf("encode enqueue batch: %w", err)
 	}
-	rows, err := executor.Query(
-		ctx,
-		`SELECT request_index, task_id::text, created FROM pgtask.enqueue_many($1::jsonb) ORDER BY request_index`,
-		encoded,
-	)
+	query := `SELECT request_index, task_id::text, created FROM pgtask.enqueue_many($1::jsonb) ORDER BY request_index`
+	if hasKeyed {
+		query = `SELECT request_index, task_id::text, created FROM pgtask.enqueue_many_keyed($1::jsonb) ORDER BY request_index`
+	}
+	rows, err := executor.Query(ctx, query, encoded)
 	if err != nil {
 		return nil, fmt.Errorf("enqueue tasks: %w", err)
 	}
@@ -235,15 +241,16 @@ func (definition TaskDefinition[Payload, Result]) requestValue(
 	if maxAttempts < 1 {
 		return enqueueRequestValue{}, errors.New("max attempts must be positive")
 	}
-	if options.ConcurrencyKey != nil && (*options.ConcurrencyKey == "" || len(*options.ConcurrencyKey) > 255) {
-		return enqueueRequestValue{}, errors.New("concurrency key must be 1 to 255 bytes")
+	if options.ConcurrencyKey != nil &&
+		(*options.ConcurrencyKey == "" || len(*options.ConcurrencyKey) > 255 || strings.ContainsRune(*options.ConcurrencyKey, '\x00')) {
+		return enqueueRequestValue{}, errors.New("concurrency key must be 1 to 255 bytes without NUL")
 	}
 	if options.ConcurrencyLimit != nil {
 		if options.ConcurrencyKey == nil {
 			return enqueueRequestValue{}, errors.New("concurrency limit requires a concurrency key")
 		}
-		if *options.ConcurrencyLimit < 1 {
-			return enqueueRequestValue{}, errors.New("concurrency limit must be positive")
+		if *options.ConcurrencyLimit < 1 || *options.ConcurrencyLimit > math.MaxInt32 {
+			return enqueueRequestValue{}, errors.New("concurrency limit must be between 1 and 2147483647")
 		}
 	}
 	payloadJSON, err := json.Marshal(payload)

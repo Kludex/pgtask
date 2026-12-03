@@ -113,6 +113,12 @@ impl ConcurrencyKey {
                 actual: value.len(),
             });
         }
+        if value.contains('\0') {
+            return Err(NameError::UnsupportedCharacter {
+                kind: "concurrency key",
+                character: '\0',
+            });
+        }
         Ok(Self(value))
     }
 
