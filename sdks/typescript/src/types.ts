@@ -16,6 +16,8 @@ export type EnqueueOptions = {
   maxAttempts?: number;
   idempotencyKey?: string;
   headers?: Record<string, JSONValue>;
+  concurrencyKey?: string;
+  concurrencyLimit?: number;
 };
 
 export class EnqueueRequest<Payload, Result> {
@@ -28,6 +30,8 @@ export class EnqueueRequest<Payload, Result> {
   readonly maxAttempts: number;
   readonly idempotencyKey: string | null;
   readonly headers: Record<string, JSONValue>;
+  readonly concurrencyKey: string | null;
+  readonly concurrencyLimit: number | null;
   declare readonly __resultType?: Result;
 
   constructor(taskName: string, payload: Payload, options: EnqueueOptions = {}) {
@@ -43,6 +47,21 @@ export class EnqueueRequest<Payload, Result> {
     if (options.runAt !== undefined && Number.isNaN(options.runAt.getTime())) {
       throw new TypeError("runAt must be a valid Date");
     }
+    if (options.concurrencyKey !== undefined) {
+      if (
+        !options.concurrencyKey ||
+        Buffer.byteLength(options.concurrencyKey) > 255 ||
+        options.concurrencyKey.includes("\0")
+      ) {
+        throw new TypeError("concurrencyKey must be 1 to 255 bytes without NUL");
+      }
+    }
+    if (options.concurrencyLimit !== undefined) {
+      if (options.concurrencyKey === undefined) {
+        throw new TypeError("concurrencyLimit requires concurrencyKey");
+      }
+      validateInteger("concurrencyLimit", options.concurrencyLimit, 1, 2_147_483_647);
+    }
     this.taskName = taskName;
     this.payload = payload;
     this.queueName = queueName;
@@ -52,6 +71,8 @@ export class EnqueueRequest<Payload, Result> {
     this.maxAttempts = maxAttempts;
     this.idempotencyKey = options.idempotencyKey ?? null;
     this.headers = { ...options.headers };
+    this.concurrencyKey = options.concurrencyKey ?? null;
+    this.concurrencyLimit = options.concurrencyLimit ?? null;
   }
 }
 

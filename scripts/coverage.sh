@@ -143,6 +143,11 @@ target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" \
     queue put coverage-cli --terminal-retention-seconds 0 >/dev/null
 target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" queue pause coverage-cli >/dev/null
 target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" queue resume coverage-cli >/dev/null
+target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" queue concurrency set coverage-cli coverage-key --limit 2 >/dev/null
+target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" queue concurrency delete coverage-cli coverage-key >/dev/null
+if target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" queue concurrency delete coverage-cli coverage-key >/dev/null 2>&1; then
+    exit 1
+fi
 if target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" queue pause coverage-cli-missing >/dev/null 2>&1; then
     exit 1
 fi

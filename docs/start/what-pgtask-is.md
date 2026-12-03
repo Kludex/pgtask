@@ -55,7 +55,8 @@ Being honest about the edges is more useful than a feature list.
   instance. That is the trade you make in exchange for transactional enqueue.
 - **It does not work through a transaction-pooling proxy alone.** Workers need one session-capable connection for
   `LISTEN`. See [Scaling and deployment](../scaling.md).
-- **It has no global rate limiter.** Concurrency is per worker and per queue.
+- **It has no distributed rate limiter.** Workers have local concurrency limits, and queues support per-key concurrency
+  caps (`max N running`), not time-window request-rate buckets.
 
 ## Why PostgreSQL only
 

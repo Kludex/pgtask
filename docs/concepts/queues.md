@@ -41,6 +41,32 @@ A paused queue accepts enqueues and stops claims. Work accumulates and nothing r
 That makes pause the right tool for an incident - you stop the damage without losing the work or asking producers to
 change. Resume and the backlog drains.
 
+## Per-key concurrency limits
+
+A worker's `concurrency` setting caps only that worker. When several workers serve one queue, give tasks a
+`concurrency_key` to cap how many tasks with that key run at once across the whole queue.
+
+You can set the limit per task at enqueue or spawn time, or on the queue via the CLI or `Client.set_concurrency_limit`:
+
+```console
+pgtask queue concurrency set default openrouter/kimi-k2.6 --limit 4
+```
+
+```python
+await client.enqueue(
+    run_case.request(
+        {"model": "openrouter/kimi-k2.6"},
+        concurrency_key="openrouter/kimi-k2.6",
+        concurrency_limit=4,
+    )
+)
+```
+
+When both a queue limit and a per-task limit are set for the same key, the smaller value applies. Only currently leased
+(`running`) tasks count against the limit - suspended tasks waiting on a sleep, signal, or child result do not hold a
+slot. Saturated keys are skipped at claim time so other work keeps moving, and workers wake automatically as soon as a
+running task releases its slot.
+
 ## Choosing how many
 
 Start with one queue per distinct operational profile, not one per task type.

@@ -10,8 +10,8 @@ use std::{
 };
 
 use pgtask_core::{
-    EnqueueRequest, HandlerVersion, QueueConfig, QueueName, RetryPolicy, ScheduleConfig, ScheduleDefinition,
-    ScheduleName, SignalName, StepName, TaskId, TaskName, TaskState, WorkerId,
+    ConcurrencyKey, EnqueueRequest, HandlerVersion, QueueConfig, QueueName, RetryPolicy, ScheduleConfig,
+    ScheduleDefinition, ScheduleName, SignalName, StepName, TaskId, TaskName, TaskState, WorkerId,
 };
 use pgtask_postgres::{PostgresError, Store};
 use pgtask_worker::{HandlerError, HandlerRegistry, Worker, WorkerConfig, WorkerError};
@@ -3073,4 +3073,92 @@ async fn worker_refuses_to_start_against_an_unmigrated_database() {
     .execute(&maintenance)
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn multiple_workers_honor_per_key_concurrency_limits_and_wake_on_release() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let suffix = Uuid::new_v4();
+    let queue_name = QueueName::new(format!("conc-workers-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("conc-work-{suffix}")).unwrap();
+    let key = ConcurrencyKey::new("openrouter/kimi-k2.6").unwrap();
+
+    store
+        .put_concurrency_limit(&queue_name, &key, std::num::NonZeroU32::new(2).unwrap())
+        .await
+        .unwrap();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let all_done = Arc::new(Notify::new());
+    let total_tasks = 8;
+
+    let make_worker = || {
+        let mut registry = HandlerRegistry::new();
+        let in_flight = Arc::clone(&in_flight);
+        let peak_in_flight = Arc::clone(&peak_in_flight);
+        let completed = Arc::clone(&completed);
+        let all_done = Arc::clone(&all_done);
+        registry.register(
+            task_name.clone(),
+            HandlerVersion::default(),
+            RetryPolicy::Never,
+            move |_task| {
+                let in_flight = Arc::clone(&in_flight);
+                let peak_in_flight = Arc::clone(&peak_in_flight);
+                let completed = Arc::clone(&completed);
+                let all_done = Arc::clone(&all_done);
+                async move {
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_in_flight.fetch_max(active, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if completed.fetch_add(1, Ordering::SeqCst) + 1 == total_tasks {
+                        all_done.notify_one();
+                    }
+                    Ok(json!({"ok": true}))
+                }
+            },
+        );
+        let mut config = WorkerConfig::new(queue_name.clone());
+        config.concurrency = NonZeroU16::new(8).unwrap();
+        // Long poll interval proves workers wake from slot release notifications rather than polling.
+        config.poll_interval = Duration::from_secs(30);
+        Worker::new(store.clone(), registry, config).unwrap()
+    };
+
+    let shutdown = CancellationToken::new();
+    let worker_a = make_worker();
+    let worker_b = make_worker();
+    let task_a = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { worker_a.run(shutdown).await }
+    });
+    let task_b = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { worker_b.run(shutdown).await }
+    });
+
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+    request.concurrency_key = Some(key);
+    let batch: Vec<_> = (0..total_tasks).map(|_| request.clone()).collect();
+    store.enqueue_many(&batch).await.unwrap();
+
+    tokio::time::timeout(TEST_TIMEOUT, all_done.notified()).await.unwrap();
+    assert!(
+        peak_in_flight.load(Ordering::SeqCst) <= 2,
+        "peak concurrent tasks for key exceeded limit: {}",
+        peak_in_flight.load(Ordering::SeqCst)
+    );
+    assert_eq!(completed.load(Ordering::SeqCst), total_tasks);
+
+    shutdown.cancel();
+    task_a.await.unwrap().unwrap();
+    task_b.await.unwrap().unwrap();
 }

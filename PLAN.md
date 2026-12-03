@@ -412,7 +412,7 @@ Exit gate: every explicit guarantee and release artifact is verified from a clea
 - Exactly-once external side effects.
 - Celery canvas compatibility.
 - Arbitrary workflow DAGs and batches.
-- Global concurrency and distributed rate limiting.
+- Distributed rate limiting (time-window token buckets). Queue-wide per-key concurrency limits are supported.
 - Kafka-style broadcast or consumer groups.
 - Per-tenant physical tables or row-level security policy management.
 - Transparent payload encryption.

@@ -1,8 +1,13 @@
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use crate::{HandlerVersion, LeaseToken, QueueName, RetryPolicy, SignalName, StepName, TaskId, TaskName, WorkerId};
+use crate::{
+    ConcurrencyKey, HandlerVersion, LeaseToken, QueueName, RetryPolicy, SignalName, StepName, TaskId, TaskName,
+    WorkerId,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueueConfig {
@@ -114,6 +119,15 @@ pub struct TaskResult {
     pub completed_at: Option<OffsetDateTime>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConcurrencyLimit {
+    pub queue_name: QueueName,
+    pub concurrency_key: ConcurrencyKey,
+    pub max_concurrent: NonZeroU32,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EnqueueRequest {
     pub task_name: TaskName,
@@ -126,6 +140,10 @@ pub struct EnqueueRequest {
     pub max_attempts: u16,
     pub idempotency_key: Option<String>,
     pub headers: Map<String, Value>,
+    #[serde(default)]
+    pub concurrency_key: Option<ConcurrencyKey>,
+    #[serde(default)]
+    pub concurrency_limit: Option<NonZeroU32>,
 }
 
 impl EnqueueRequest {
@@ -140,6 +158,8 @@ impl EnqueueRequest {
             max_attempts: 5,
             idempotency_key: None,
             headers: Map::new(),
+            concurrency_key: None,
+            concurrency_limit: None,
         }
     }
 }
@@ -166,6 +186,10 @@ pub struct Task {
     pub attempt: u16,
     pub failed_attempts: u16,
     pub max_attempts: u16,
+    #[serde(default)]
+    pub concurrency_key: Option<ConcurrencyKey>,
+    #[serde(default)]
+    pub concurrency_limit: Option<NonZeroU32>,
     pub retry_policy: Option<RetryPolicy>,
     pub lease_token: Option<LeaseToken>,
     pub lease_owner: Option<WorkerId>,

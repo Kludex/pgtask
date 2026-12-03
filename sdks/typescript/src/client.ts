@@ -134,21 +134,40 @@ export class Client {
   ) {
     await ensureStorageProtocol(executor);
     const headers = injectHeaders(request.headers);
-    const result = await executor.query<EnqueueRow>(
-      `SELECT task_id::text, created
-       FROM pgtask.enqueue($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
-      [
-        request.taskName,
-        JSON.stringify(request.payload),
-        request.queueName,
-        request.handlerVersion,
-        request.runAt,
-        request.priority,
-        request.maxAttempts,
-        request.idempotencyKey,
-        JSON.stringify(headers),
-      ],
-    );
+    const result =
+      request.concurrencyKey !== null
+        ? await executor.query<EnqueueRow>(
+            `SELECT task_id::text, created
+             FROM pgtask.enqueue($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+            [
+              request.taskName,
+              JSON.stringify(request.payload),
+              request.queueName,
+              request.handlerVersion,
+              request.runAt,
+              request.priority,
+              request.maxAttempts,
+              request.idempotencyKey,
+              JSON.stringify(headers),
+              request.concurrencyKey,
+              request.concurrencyLimit,
+            ],
+          )
+        : await executor.query<EnqueueRow>(
+            `SELECT task_id::text, created
+             FROM pgtask.enqueue($1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+            [
+              request.taskName,
+              JSON.stringify(request.payload),
+              request.queueName,
+              request.handlerVersion,
+              request.runAt,
+              request.priority,
+              request.maxAttempts,
+              request.idempotencyKey,
+              JSON.stringify(headers),
+            ],
+          );
     const row = result.rows[0];
     if (row === undefined) {
       throw new Error("pgtask.enqueue returned no result");
@@ -171,10 +190,15 @@ export class Client {
       max_attempts: request.maxAttempts,
       idempotency_key: request.idempotencyKey,
       headers: injectHeaders(request.headers),
+      ...(request.concurrencyKey !== null ? { concurrency_key: request.concurrencyKey } : {}),
+      ...(request.concurrencyLimit !== null ? { concurrency_limit: request.concurrencyLimit } : {}),
     }));
+    const fn = requests.some((request) => request.concurrencyKey !== null)
+      ? "pgtask.enqueue_many_keyed"
+      : "pgtask.enqueue_many";
     const result = await executor.query<BatchEnqueueRow>(
       `SELECT request_index::integer, task_id::text, created
-       FROM pgtask.enqueue_many($1::jsonb)
+       FROM ${fn}($1::jsonb)
        ORDER BY request_index`,
       [JSON.stringify(tasks)],
     );

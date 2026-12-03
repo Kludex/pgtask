@@ -49,6 +49,8 @@ class EnqueueRequest(Generic[ResultT]):
     max_attempts: int = 5
     idempotency_key: str | None = None
     headers: dict[str, JSONValue] = field(default_factory=dict)
+    concurrency_key: str | None = None
+    concurrency_limit: int | None = None
 
 
 def _headers_with_context(headers: dict[str, JSONValue]) -> dict[str, JSONValue]:
@@ -68,6 +70,8 @@ def _request_value(request: EnqueueRequest[Any]) -> dict[str, Any]:
         "max_attempts": request.max_attempts,
         "idempotency_key": request.idempotency_key,
         "headers": _headers_with_context(request.headers),
+        "concurrency_key": request.concurrency_key,
+        "concurrency_limit": request.concurrency_limit,
     }
 
 
@@ -88,6 +92,8 @@ class TaskDefinition(Generic[PayloadT, ResultT]):
         max_attempts: int = 5,
         idempotency_key: str | None = None,
         headers: dict[str, JSONValue] | None = None,
+        concurrency_key: str | None = None,
+        concurrency_limit: int | None = None,
     ) -> EnqueueRequest[ResultT]:
         return EnqueueRequest(
             task_name=self.name,
@@ -99,6 +105,8 @@ class TaskDefinition(Generic[PayloadT, ResultT]):
             max_attempts=max_attempts,
             idempotency_key=idempotency_key,
             headers={} if headers is None else headers,
+            concurrency_key=concurrency_key,
+            concurrency_limit=concurrency_limit,
         )
 
 
@@ -208,6 +216,8 @@ class Task:
     run_at: datetime
     created_at: datetime
     _context: _native.TaskContext = field(repr=False, compare=False)
+    concurrency_key: str | None = None
+    concurrency_limit: int | None = None
 
     @classmethod
     def from_native(cls, value: dict[str, Any], context: _native.TaskContext) -> Task:
@@ -225,6 +235,8 @@ class Task:
             max_attempts=int(value["max_attempts"]),
             run_at=datetime.fromisoformat(value["run_at"].replace("Z", "+00:00")),
             created_at=datetime.fromisoformat(value["created_at"].replace("Z", "+00:00")),
+            concurrency_key=str(value["concurrency_key"]) if value.get("concurrency_key") is not None else None,
+            concurrency_limit=int(value["concurrency_limit"]) if value.get("concurrency_limit") is not None else None,
             _context=context,
         )
 
@@ -365,27 +377,56 @@ class Client:
     async def cancel(self, task_id: str) -> bool:
         return await self._native.cancel(task_id)
 
+    async def set_concurrency_limit(self, queue_name: str, concurrency_key: str, max_concurrent: int) -> None:
+        await self._native.set_concurrency_limit(queue_name, concurrency_key, max_concurrent)
+
+    async def delete_concurrency_limit(self, queue_name: str, concurrency_key: str) -> bool:
+        return await self._native.delete_concurrency_limit(queue_name, concurrency_key)
+
     @staticmethod
     async def enqueue_on(connection: TransactionConnection, request: EnqueueRequest[Any]) -> tuple[str, bool]:
         from psycopg.types.json import Jsonb
 
-        cursor = await connection.execute(
-            """
-            SELECT task_id::text, created
-            FROM pgtask.enqueue(%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                request.task_name,
-                Jsonb(request.payload),
-                request.queue_name,
-                request.handler_version,
-                request.run_at,
-                request.priority,
-                request.max_attempts,
-                request.idempotency_key,
-                Jsonb(_headers_with_context(request.headers)),
-            ),
-        )
+        if request.concurrency_limit is not None and request.concurrency_key is None:
+            raise ValueError("concurrency_limit requires concurrency_key")
+        if request.concurrency_key is not None:
+            cursor = await connection.execute(
+                """
+                SELECT task_id::text, created
+                FROM pgtask.enqueue(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    request.task_name,
+                    Jsonb(request.payload),
+                    request.queue_name,
+                    request.handler_version,
+                    request.run_at,
+                    request.priority,
+                    request.max_attempts,
+                    request.idempotency_key,
+                    Jsonb(_headers_with_context(request.headers)),
+                    request.concurrency_key,
+                    request.concurrency_limit,
+                ),
+            )
+        else:
+            cursor = await connection.execute(
+                """
+                SELECT task_id::text, created
+                FROM pgtask.enqueue(%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    request.task_name,
+                    Jsonb(request.payload),
+                    request.queue_name,
+                    request.handler_version,
+                    request.run_at,
+                    request.priority,
+                    request.max_attempts,
+                    request.idempotency_key,
+                    Jsonb(_headers_with_context(request.headers)),
+                ),
+            )
         row = await cursor.fetchone()
         if row is None:
             raise RuntimeError("pgtask.enqueue returned no result")
@@ -398,10 +439,15 @@ class Client:
     ) -> list[tuple[str, bool]]:
         from psycopg.types.json import Jsonb
 
+        has_keyed = any(request.concurrency_key is not None for request in requests)
+        for request in requests:
+            if request.concurrency_limit is not None and request.concurrency_key is None:
+                raise ValueError("concurrency_limit requires concurrency_key")
+        function = "pgtask.enqueue_many_keyed" if has_keyed else "pgtask.enqueue_many"
         cursor = await connection.execute(
-            """
+            f"""
             SELECT request_index, task_id::text, created
-            FROM pgtask.enqueue_many(%s)
+            FROM {function}(%s)
             ORDER BY request_index
             """,
             (Jsonb([_request_value(request) for request in requests]),),

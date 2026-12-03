@@ -1,8 +1,8 @@
 use std::{str::FromStr, time::Duration};
 
 use pgtask_core::{
-    EnqueueRequest, LeaseToken, STORAGE_PROTOCOL_RANGE, ScheduleConfig, ScheduleDefinition, ScheduleName, SignalName,
-    StepName, TaskId, TaskName,
+    ConcurrencyKey, EnqueueRequest, LeaseToken, QueueName, STORAGE_PROTOCOL_RANGE, ScheduleConfig, ScheduleDefinition,
+    ScheduleName, SignalName, StepName, TaskId, TaskName,
 };
 use pgtask_postgres::{PostgresError, ResultWaitRequest, SignalWaitRequest, Store};
 use serde_json::json;
@@ -299,6 +299,95 @@ async fn rejects_corrupted_task_state() {
         store.task_result(task_id).await,
         Err(PostgresError::InvalidTask(message)) if message.contains("unknown state")
     ));
+
+    // Also verify corrupted retry policy, concurrency_key, and concurrency_limit rows are rejected.
+    sqlx::query("ALTER TABLE pgtask.tasks DROP CONSTRAINT tasks_retry_policy_check")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pgtask.tasks SET state = 'pending', retry_kind = 'bogus' WHERE id = $1")
+        .bind(task_id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.get_task(task_id).await,
+        Err(PostgresError::InvalidTask(message)) if message.contains("retry policy")
+    ));
+
+    sqlx::query("ALTER TABLE pgtask.tasks DROP CONSTRAINT tasks_concurrency_key_check")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE pgtask.tasks DROP CONSTRAINT tasks_concurrency_limit_check")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pgtask.tasks SET retry_kind = NULL, concurrency_key = '' WHERE id = $1")
+        .bind(task_id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.get_task(task_id).await,
+        Err(PostgresError::InvalidTask(_))
+    ));
+    sqlx::query("UPDATE pgtask.tasks SET concurrency_key = 'k', concurrency_limit = 0 WHERE id = $1")
+        .bind(task_id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.get_task(task_id).await,
+        Err(PostgresError::InvalidTask(message)) if message.contains("concurrency_limit is zero")
+    ));
+
+    drop_isolated_store(store, &maintenance, &database_name).await;
+}
+
+#[tokio::test]
+async fn rejects_corrupted_concurrency_limits_and_closed_pool_queries() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let (store, maintenance, database_name) = isolated_store(&database_url).await;
+
+    let queue = QueueName::new("corrupt-conc-queue").unwrap();
+    let key = ConcurrencyKey::new("corrupt-key").unwrap();
+    store
+        .put_concurrency_limit(&queue, &key, std::num::NonZeroU32::new(1).unwrap())
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE pgtask.concurrency_limits DROP CONSTRAINT concurrency_limits_max_concurrent_check")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pgtask.concurrency_limits SET max_concurrent = 0 WHERE queue_name = $1")
+        .bind(queue.as_str())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.get_concurrency_limit(&queue, &key).await,
+        Err(PostgresError::InvalidTask(message)) if message.contains("max_concurrent is zero")
+    ));
+    assert!(matches!(
+        store.list_concurrency_limits(&queue).await,
+        Err(PostgresError::InvalidTask(message)) if message.contains("max_concurrent is zero")
+    ));
+
+    assert!(store.release_leases(&[]).await.unwrap().is_empty());
+    let closed_store = Store::from_pool(store.pool().clone());
+    closed_store.pool().close().await;
+    assert!(
+        closed_store
+            .put_concurrency_limit(&queue, &key, std::num::NonZeroU32::new(1).unwrap())
+            .await
+            .is_err()
+    );
+    assert!(closed_store.delete_concurrency_limit(&queue, &key).await.is_err());
+    assert!(closed_store.get_concurrency_limit(&queue, &key).await.is_err());
+    assert!(closed_store.list_concurrency_limits(&queue).await.is_err());
 
     drop_isolated_store(store, &maintenance, &database_name).await;
 }

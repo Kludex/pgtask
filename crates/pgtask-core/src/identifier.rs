@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 const MAX_QUEUE_NAME_BYTES: usize = 128;
 const MAX_TASK_NAME_BYTES: usize = 255;
+const MAX_CONCURRENCY_KEY_BYTES: usize = 255;
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum NameError {
@@ -92,6 +93,70 @@ name_type!(ScheduleName, "schedule name", MAX_TASK_NAME_BYTES);
 name_type!(SignalName, "signal name", MAX_TASK_NAME_BYTES);
 name_type!(StepName, "step name", MAX_TASK_NAME_BYTES);
 name_type!(TaskName, "task name", MAX_TASK_NAME_BYTES);
+
+fn validate_concurrency_key(value: &str) -> Result<(), NameError> {
+    if value.is_empty() {
+        return Err(NameError::Empty {
+            kind: "concurrency key",
+        });
+    }
+    if value.len() > MAX_CONCURRENCY_KEY_BYTES {
+        return Err(NameError::TooLong {
+            kind: "concurrency key",
+            maximum: MAX_CONCURRENCY_KEY_BYTES,
+            actual: value.len(),
+        });
+    }
+    if value.contains('\0') {
+        return Err(NameError::UnsupportedCharacter {
+            kind: "concurrency key",
+            character: '\0',
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ConcurrencyKey(String);
+
+impl ConcurrencyKey {
+    pub fn new(value: impl Into<String>) -> Result<Self, NameError> {
+        let value = value.into();
+        validate_concurrency_key(&value)?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ConcurrencyKey {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ConcurrencyKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl TryFrom<String> for ConcurrencyKey {
+    type Error = NameError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<ConcurrencyKey> for String {
+    fn from(value: ConcurrencyKey) -> Self {
+        value.0
+    }
+}
 
 impl Default for QueueName {
     fn default() -> Self {

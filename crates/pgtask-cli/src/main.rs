@@ -1,8 +1,12 @@
-use std::{error::Error, num::NonZeroU64, time::Duration};
+use std::{
+    error::Error,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use clap::{Parser, Subcommand};
 use pgtask::{
-    core::{QueueConfig, QueueName, TaskId},
+    core::{ConcurrencyKey, QueueConfig, QueueName, TaskId},
     postgres::Store,
 };
 
@@ -63,6 +67,24 @@ enum QueueCommand {
     },
     Resume {
         name: String,
+    },
+    Concurrency {
+        #[command(subcommand)]
+        command: QueueConcurrencyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueConcurrencyCommand {
+    Set {
+        queue: String,
+        key: String,
+        #[arg(long)]
+        limit: NonZeroU32,
+    },
+    Delete {
+        queue: String,
+        key: String,
     },
 }
 
@@ -140,6 +162,25 @@ async fn run_queue_command(store: &Store, command: QueueCommand) -> Result<(), B
             }
             println!("queue {queue} resumed");
         }
+        QueueCommand::Concurrency { command } => match command {
+            QueueConcurrencyCommand::Set { queue, key, limit } => {
+                let queue = QueueName::new(queue)?;
+                let key = ConcurrencyKey::new(key)?;
+                let configured = store.put_concurrency_limit(&queue, &key, limit).await?;
+                println!(
+                    "queue {} concurrency limit for {} set to {}",
+                    configured.queue_name, configured.concurrency_key, configured.max_concurrent
+                );
+            }
+            QueueConcurrencyCommand::Delete { queue, key } => {
+                let queue = QueueName::new(queue)?;
+                let key = ConcurrencyKey::new(key)?;
+                if !store.delete_concurrency_limit(&queue, &key).await? {
+                    return Err(format!("queue {queue} has no concurrency limit for {key}").into());
+                }
+                println!("queue {queue} concurrency limit for {key} deleted");
+            }
+        },
     }
     Ok(())
 }

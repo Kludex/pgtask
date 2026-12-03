@@ -33,6 +33,8 @@ pgtask queue put default \
   --idempotency-retention-seconds 2592000 \
   --max-outstanding-tasks 100000 \
   --starvation-timeout-seconds 300
+pgtask queue concurrency set default openrouter/kimi-k2.6 --limit 4
+pgtask queue concurrency delete default openrouter/kimi-k2.6
 pgtask retention default --limit 1000
 ```
 
