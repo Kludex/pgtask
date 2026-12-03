@@ -67,6 +67,13 @@ struct TaskSearch {
 }
 
 #[derive(Deserialize)]
+struct DashboardPagination {
+    after: Option<String>,
+    after_limit_queue: Option<String>,
+    after_limit_key: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct NamePagination {
     after: Option<String>,
 }
@@ -107,16 +114,30 @@ fn build_application(pool: PgPool, administrator: Option<AdministratorConfig>) -
 }
 
 async fn health(State(state): State<AppState>) -> Result<&'static str, WebError> {
-    sqlx::query("SELECT 1").execute(&state.pool).await?;
+    sqlx::query(
+        "SELECT 1 FROM pgtask.queue_overview WHERE false \
+         UNION ALL SELECT 1 FROM pgtask.task_overview WHERE false \
+         UNION ALL SELECT 1 FROM pgtask.concurrency_limit_overview WHERE false",
+    )
+    .execute(&state.pool)
+    .await?;
     Ok("healthy")
 }
 
 async fn dashboard(
     State(state): State<AppState>,
-    Query(pagination): Query<NamePagination>,
+    Query(pagination): Query<DashboardPagination>,
 ) -> Result<Html<String>, WebError> {
+    let after_limit = match (
+        pagination.after_limit_queue.as_deref(),
+        pagination.after_limit_key.as_deref(),
+    ) {
+        (Some(queue), Some(key)) => Some((queue, key)),
+        (None, None) => None,
+        _ => return Err(WebError::InvalidCursor),
+    };
     Ok(Html(pages::dashboard(
-        &Dashboard::load(&state.pool, pagination.after.as_deref()).await?,
+        &Dashboard::load(&state.pool, pagination.after.as_deref(), after_limit).await?,
     )))
 }
 

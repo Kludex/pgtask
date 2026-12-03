@@ -12,6 +12,7 @@ const STYLE: &str = "body{font:15px system-ui;max-width:1200px;margin:0 auto;pad
 nav{display:flex;gap:16px;margin-bottom:24px}a{color:#075985}table{width:100%;border-collapse:collapse;margin:12px 0 28px}\
 th,td{text-align:left;padding:8px;border-bottom:1px solid #d5d8dc;vertical-align:top}th{font-size:13px;color:#566573}\
 code,pre{font:13px ui-monospace,monospace}pre{white-space:pre-wrap;background:#f4f6f7;padding:12px;border-radius:6px}\
+.key{white-space:pre-wrap;overflow-wrap:anywhere}\
 .state{font-weight:600}.muted{color:#707b7c}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}\
 .card{border:1px solid #d5d8dc;border-radius:8px;padding:16px}.card h2{margin-top:0}input{padding:8px;width:min(420px,80%)}\
 button{padding:8px;margin-right:8px}.actions{display:flex;gap:8px}.pagination{display:flex;justify-content:flex-end;margin:0 0 28px}";
@@ -39,6 +40,18 @@ fn optional_time(value: Option<OffsetDateTime>) -> String {
     value.map_or_else(|| "-".to_owned(), time)
 }
 
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "%{byte:02X}").unwrap();
+        }
+    }
+    encoded
+}
+
 fn format_concurrency(key: Option<&str>, task_limit: Option<i32>, queue_limit: Option<i32>) -> String {
     let Some(key) = key else {
         return "-".to_owned();
@@ -50,8 +63,8 @@ fn format_concurrency(key: Option<&str>, task_limit: Option<i32>, queue_limit: O
         (None, None) => None,
     };
     match effective {
-        Some(limit) => format!("<code>{}</code> (max {limit})", encode_text(key)),
-        None => format!("<code>{}</code>", encode_text(key)),
+        Some(limit) => format!("<code class=\"key\">{}</code> (max {limit})", encode_text(key)),
+        None => format!("<code class=\"key\">{}</code>", encode_text(key)),
     }
 }
 
@@ -60,7 +73,7 @@ fn concurrency_limit_rows(limits: &[ConcurrencyLimitSummary]) -> String {
     for limit in limits {
         write!(
             rows,
-            "<tr><td>{}</td><td><code>{}</code></td><td>{}/{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td><code class=\"key\">{}</code></td><td>{}/{}</td><td>{}</td></tr>",
             encode_text(&limit.queue_name),
             encode_text(&limit.concurrency_key),
             limit.running_count,
@@ -178,13 +191,24 @@ pub fn dashboard(data: &Dashboard) -> String {
             encode_double_quoted_attribute(cursor),
         )
     });
-    let limits_section = if data.concurrency_limits.is_empty() {
+    let limits_section = if data.concurrency_limits.items.is_empty() {
         String::new()
     } else {
+        let limits_pagination = data
+            .concurrency_limits
+            .next
+            .as_ref()
+            .map_or_else(String::new, |(queue, key)| {
+                format!(
+                    "<div class=\"pagination\"><a href=\"/?after_limit_queue={}&amp;after_limit_key={}\">Next limits page</a></div>",
+                    encode_query_component(queue),
+                    encode_query_component(key),
+                )
+            });
         format!(
             "<h2>Concurrency limits</h2><table><thead><tr><th>Queue</th><th>Key</th><th>Running / Limit</th>\
-             <th>Updated</th></tr></thead><tbody>{}</tbody></table>",
-            concurrency_limit_rows(&data.concurrency_limits),
+             <th>Updated</th></tr></thead><tbody>{}</tbody></table>{limits_pagination}",
+            concurrency_limit_rows(&data.concurrency_limits.items),
         )
     };
     let body = format!(
@@ -196,7 +220,7 @@ pub fn dashboard(data: &Dashboard) -> String {
          <div class=\"card\"><h2>Schedules</h2><p>{} configured</p><a href=\"/schedules\">Inspect schedules</a></div>\
          <div class=\"card\"><h2>Workers</h2><p>{} registered</p><a href=\"/workers\">Inspect workers</a></div></div>",
         queue_rows(&data.queues.items),
-        data.tasks.len(),
+        data.visible_task_count,
         data.schedule_count,
         data.worker_count,
     );
@@ -279,7 +303,7 @@ pub fn task(task: &TaskDetail, administrator: bool) -> String {
         String::new()
     };
     let concurrency = task.concurrency_key.as_deref().map_or_else(String::new, |key| {
-        let mut details = vec![format!("key <code>{}</code>", encode_text(key))];
+        let mut details = vec![format!("key <code class=\"key\">{}</code>", encode_text(key))];
         if let Some(limit) = task.concurrency_limit {
             details.push(format!("task limit {limit}"));
         }

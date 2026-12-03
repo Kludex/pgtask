@@ -275,7 +275,7 @@ async fn observer_pages_cover_queues_tasks_schedules_workers_and_not_found() {
     queue_cap_req.concurrency_key = Some(queue_cap_key);
     store.enqueue(&queue_cap_req).await.unwrap();
     let (_, all_tasks) = response(&app, "/tasks").await;
-    assert!(all_tasks.contains(&format!("<code>{key_only}</code>")));
+    assert!(all_tasks.contains(&format!("<code class=\"key\">{key_only}</code>")));
     assert!(all_tasks.contains("(max 2)"));
     assert!(all_tasks.contains("(max 4)"));
     let (_, task) = response(&app, &format!("/tasks/{task_id}")).await;
@@ -447,10 +447,10 @@ async fn application_runs_with_a_role_that_can_only_read_observer_views() {
         .unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT SELECT ON \
-         pgtask.queue_overview, pgtask.task_view, pgtask.attempt_view, pgtask.worker_view, \
+         pgtask.queue_overview, pgtask.task_view, pgtask.task_overview, pgtask.attempt_view, pgtask.worker_view, \
          pgtask.worker_capability_view, pgtask.checkpoint_view, pgtask.schedule_view, \
          pgtask.schedule_occurrence_view, pgtask.signal_view, pgtask.administrator_audit_view, \
-         pgtask.concurrency_limit_view, pgtask.task_concurrency_view TO {role}"
+         pgtask.concurrency_limit_view, pgtask.concurrency_limit_overview TO {role}"
     )))
     .execute(&admin)
     .await
@@ -461,6 +461,7 @@ async fn application_runs_with_a_role_that_can_only_read_observer_views() {
         .password("observer-test");
     let observer = PgPool::connect_with(options).await.unwrap();
     let app = application(observer.clone());
+    assert_eq!(response(&app, "/healthz").await.0, StatusCode::OK);
     assert_eq!(response(&app, "/").await.0, StatusCode::OK);
     assert!(
         sqlx::query("DELETE FROM pgtask.tasks")
@@ -478,4 +479,103 @@ async fn application_runs_with_a_role_that_can_only_read_observer_views() {
         .execute(&admin)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn concurrency_limits_track_running_counts_per_queue_escape_html_and_paginate() {
+    let Ok(database_url) = std::env::var("PGTASK_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let suffix = Uuid::new_v4();
+    let queue_a = QueueName::new(format!("cl-a-{suffix}")).unwrap();
+    let queue_b = QueueName::new(format!("cl-b-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("cl-task-{suffix}")).unwrap();
+    let shared_key = ConcurrencyKey::new(format!("<b>  {suffix}</b>")).unwrap();
+
+    store
+        .put_concurrency_limit(&queue_a, &shared_key, NonZeroU32::new(2).unwrap())
+        .await
+        .unwrap();
+    store
+        .put_concurrency_limit(&queue_b, &shared_key, NonZeroU32::new(4).unwrap())
+        .await
+        .unwrap();
+
+    let mut req_a = EnqueueRequest::new(task_name.clone(), json!({}));
+    req_a.queue_name = queue_a.clone();
+    req_a.concurrency_key = Some(shared_key.clone());
+    let running_id = store.enqueue(&req_a).await.unwrap().task_id;
+    let pending_id = store.enqueue(&req_a).await.unwrap().task_id;
+    let claimed = store
+        .claim(
+            &queue_a,
+            WorkerId::new(),
+            &[(task_name.clone(), HandlerVersion::default())],
+            1,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_ne!(running_id, pending_id);
+
+    let mut req_b = EnqueueRequest::new(task_name, json!({}));
+    req_b.queue_name = queue_b.clone();
+    req_b.concurrency_key = Some(shared_key.clone());
+    store.enqueue(&req_b).await.unwrap();
+
+    let app = application(store.pool().clone());
+    let (_, dashboard_page) = response(&app, "/?after_limit_queue=cl-a-&after_limit_key=").await;
+    let escaped_key = format!("&lt;b&gt;  {suffix}&lt;/b&gt;");
+    let row_a = dashboard_page
+        .split("<tr>")
+        .find(|row| row.contains(&format!("<td>{queue_a}</td>")) && row.contains(&escaped_key))
+        .expect("queue_a concurrency limit row");
+    assert!(
+        row_a.contains("<td>1/2</td>"),
+        "running count should exclude pending: {row_a}"
+    );
+    let row_b = dashboard_page
+        .split("<tr>")
+        .find(|row| row.contains(&format!("<td>{queue_b}</td>")) && row.contains(&escaped_key))
+        .expect("queue_b concurrency limit row");
+    assert!(
+        row_b.contains("<td>0/4</td>"),
+        "same key in queue_b is independent: {row_b}"
+    );
+    assert!(!dashboard_page.contains(&format!("<b>  {suffix}</b>")));
+
+    let (_, task_list) = response(&app, &format!("/tasks?query={suffix}")).await;
+    assert!(task_list.contains(&escaped_key));
+    assert!(!task_list.contains(&format!("<b>  {suffix}</b>")));
+    let (_, task_detail) = response(&app, &format!("/tasks/{}", running_id.as_uuid())).await;
+    assert!(task_detail.contains(&escaped_key));
+    assert!(!task_detail.contains(&format!("<b>  {suffix}</b>")));
+
+    // Paginate > 100 concurrency limits.
+    let page_queue = QueueName::new(format!("cl-page-{suffix}")).unwrap();
+    for index in 0..105 {
+        let key = ConcurrencyKey::new(format!("k-{index:03}")).unwrap();
+        store
+            .put_concurrency_limit(&page_queue, &key, NonZeroU32::new(1).unwrap())
+            .await
+            .unwrap();
+    }
+    let (_, page_one) = response(&app, &format!("/?after_limit_queue={page_queue}&after_limit_key=k-")).await;
+    assert!(page_one.contains("k-000"));
+    assert!(page_one.contains("k-099"));
+    assert!(!page_one.contains("k-100"));
+    assert!(page_one.contains("Next limits page"));
+
+    let (_, page_two) = response(&app, &format!("/?after_limit_queue={page_queue}&after_limit_key=k-099")).await;
+    assert!(!page_two.contains("k-099"));
+    assert!(page_two.contains("k-100"));
+    assert!(page_two.contains("k-104"));
+
+    assert_eq!(
+        response(&app, "/?after_limit_queue=only-one").await.0,
+        StatusCode::BAD_REQUEST
+    );
 }
