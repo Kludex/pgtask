@@ -1,12 +1,12 @@
-use std::{str::FromStr, time::Duration};
+use std::{num::NonZeroU32, str::FromStr, time::Duration};
 
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, QueueConfig, QueueName, SignalName, StepName, Task, TaskId, TaskName, TaskState,
     WorkerId,
 };
 use pgtask_postgres::{
-    PostgresError, ResultWait, ResultWaitRequest, SignalWait, SignalWaitRequest, SpawnRequest, Store, TaskChanges,
-    TaskResultWait,
+    PostgresError, ResultWait, ResultWaitRequest, SignalWait, SignalWaitRequest, SpawnRequest, Store, StoreConfig,
+    TaskChanges, TaskResultWait,
 };
 use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -976,4 +976,291 @@ async fn cancelled_result_wait_waits_again_after_an_administrator_retry() {
             json!({"state": "succeeded", "result": "done", "error": null})
         ))
     );
+}
+
+#[tokio::test]
+async fn store_config_validates_and_applies_acquire_timeout() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let invalid = StoreConfig::new(&database_url).with_acquire_timeout(Duration::ZERO);
+    assert!(matches!(
+        Store::connect_with_config(&invalid).await,
+        Err(PostgresError::InvalidAcquireTimeout)
+    ));
+
+    let valid = StoreConfig::new(&database_url)
+        .with_query_connections(NonZeroU32::new(2).unwrap())
+        .with_acquire_timeout(Duration::from_secs(5));
+    let store = Store::connect_with_config(&valid).await.unwrap();
+    store.health().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_task_results_preserve_order_duplicates_and_missing_entries() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    assert!(store.task_results(&[]).await.unwrap().is_empty());
+
+    let suffix = Uuid::new_v4();
+    let queue_name = QueueName::new(format!("batch-results-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("batch-results-handler-{suffix}")).unwrap();
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+
+    let first_id = store.enqueue(&request).await.unwrap().task_id;
+    let second_id = store.enqueue(&request).await.unwrap().task_id;
+    let missing_id = TaskId::new();
+
+    let claimed = claim_one(&store, &queue_name, &task_name).await;
+    store
+        .complete(
+            claimed.id,
+            claimed.attempt,
+            claimed.lease_token.unwrap(),
+            Some(&json!({"done": 1})),
+        )
+        .await
+        .unwrap();
+
+    let results = store
+        .task_results(&[second_id, missing_id, first_id, first_id])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0].as_ref().unwrap().state, TaskState::Pending);
+    assert!(results[1].is_none());
+    assert_eq!(results[2].as_ref().unwrap().state, TaskState::Succeeded);
+    assert_eq!(results[2].as_ref().unwrap().result, Some(json!({"done": 1})));
+    assert_eq!(results[3], results[2]);
+}
+
+#[tokio::test]
+async fn batch_wait_for_task_results_handles_completions_duplicates_missing_and_timeouts() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect_with_config(
+        &StoreConfig::new(&database_url).with_query_connections(NonZeroU32::new(2).unwrap()),
+    )
+    .await
+    .unwrap();
+    store.migrate().await.unwrap();
+
+    assert!(store.wait_for_task_results(&[], None).await.unwrap().is_empty());
+
+    let suffix = Uuid::new_v4();
+    let queue_name = QueueName::new(format!("batch-wait-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("batch-wait-handler-{suffix}")).unwrap();
+    let requests: Vec<_> = (0..12)
+        .map(|index| {
+            let mut request = EnqueueRequest::new(task_name.clone(), json!({ "index": index }));
+            request.queue_name = queue_name.clone();
+            request.priority = i16::try_from(12 - index).unwrap();
+            request
+        })
+        .collect();
+    let enqueued = store.enqueue_many(&requests).await.unwrap();
+    let ids: Vec<TaskId> = enqueued.into_iter().map(|entry| entry.task_id).collect();
+    let missing_id = TaskId::new();
+
+    // Finish the first task before waiting to cover the immediate-terminal path.
+    let first = claim_one(&store, &queue_name, &task_name).await;
+    assert_eq!(first.id, ids[0]);
+    store
+        .complete(first.id, first.attempt, first.lease_token.unwrap(), Some(&json!(0)))
+        .await
+        .unwrap();
+
+    // Already-finished + missing returns immediately without blocking.
+    let immediate = store
+        .wait_for_task_results(&[ids[0], missing_id], Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        &immediate[0],
+        TaskResultWait::Ready(result) if result.result == Some(json!(0))
+    ));
+    assert_eq!(immediate[1], TaskResultWait::NotFound);
+
+    // Wait unboundedly for tasks 1..10 (with a duplicate) while completing them concurrently.
+    let mut batch_ids = ids[1..10].to_vec();
+    batch_ids.push(ids[1]);
+    let waiting_store = store.clone();
+    let expected_ids = batch_ids.clone();
+    let handle = tokio::spawn(async move { waiting_store.wait_for_task_results(&expected_ids, None).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let claimed = store
+        .claim(
+            &queue_name,
+            WorkerId::new(),
+            &[(task_name.clone(), HandlerVersion::default())],
+            9,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 9);
+    for task in claimed {
+        store
+            .complete(
+                task.id,
+                task.attempt,
+                task.lease_token.unwrap(),
+                Some(&task.payload["index"]),
+            )
+            .await
+            .unwrap();
+    }
+
+    let outcomes = timeout(Duration::from_secs(5), handle).await.unwrap().unwrap();
+    assert_eq!(outcomes.len(), 10);
+    for (offset, outcome) in outcomes[..9].iter().enumerate() {
+        assert!(matches!(
+            outcome,
+            TaskResultWait::Ready(result) if result.state == TaskState::Succeeded && result.result == Some(json!(offset + 1))
+        ));
+    }
+    assert_eq!(outcomes[9], outcomes[0]);
+
+    // Mix of completed, missing, and still-pending tasks with a short deadline.
+    let partial = store
+        .wait_for_task_results(&[ids[0], ids[10], missing_id], Some(Duration::from_millis(50)))
+        .await
+        .unwrap();
+    assert!(matches!(partial[0], TaskResultWait::Ready(_)));
+    assert_eq!(partial[1], TaskResultWait::TimedOut);
+    assert_eq!(partial[2], TaskResultWait::NotFound);
+}
+
+#[tokio::test]
+async fn batch_wait_for_task_results_reports_disappeared_tasks() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let suffix = Uuid::new_v4();
+    let task_name = TaskName::new(format!("batch-disappeared-handler-{suffix}")).unwrap();
+    let disappeared_id = store
+        .enqueue(&EnqueueRequest::new(task_name, json!({})))
+        .await
+        .unwrap()
+        .task_id;
+
+    let waiting_store = store.clone();
+    let disappeared_waiter = tokio::spawn(async move {
+        waiting_store
+            .wait_for_task_results(&[disappeared_id], Some(Duration::from_secs(2)))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sqlx::query("DELETE FROM pgtask.tasks WHERE id = $1")
+        .bind(disappeared_id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_notify(pgtask.result_channel($1), $1::text)")
+        .bind(disappeared_id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        disappeared_waiter.await.unwrap(),
+        Err(PostgresError::InvalidTask(message)) if message.contains("disappeared")
+    ));
+}
+
+#[tokio::test]
+async fn targeted_notification_listener_surfaces_buffer_overrun_as_reconnect() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let suffix = Uuid::new_v4();
+    let task_name = TaskName::new(format!("lag-result-handler-{suffix}")).unwrap();
+    let task_id = store
+        .enqueue(&EnqueueRequest::new(task_name, json!({})))
+        .await
+        .unwrap()
+        .task_id;
+    let mut listener = store.result_listener(task_id).await.unwrap();
+
+    // Send more notifications than the single-filter subscriber buffer (16) without reading.
+    for _ in 0..32 {
+        sqlx::query("SELECT pg_notify(pgtask.result_channel($1), $1::text)")
+            .bind(task_id.as_uuid())
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(matches!(
+        timeout(Duration::from_secs(2), listener.recv()).await.unwrap(),
+        Err(PostgresError::NotificationReconnected)
+    ));
+}
+
+#[tokio::test]
+async fn batch_wait_for_task_results_recovers_after_listener_reconnect() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let (store, role) = store_with_listener_role(&database_url).await;
+    store.migrate().await.unwrap();
+
+    let suffix = Uuid::new_v4();
+    let queue_name = QueueName::new(format!("batch-reconnect-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("batch-reconnect-handler-{suffix}")).unwrap();
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+    let task_id = store.enqueue(&request).await.unwrap().task_id;
+
+    let waiting_store = store.clone();
+    let handle = tokio::spawn(async move {
+        waiting_store
+            .wait_for_task_results(&[task_id], Some(Duration::from_secs(5)))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Terminate the listener backend so PgListener reconnects and emits NotificationReconnected.
+    let terminated: bool =
+        sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1")
+            .bind(&role)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(terminated);
+
+    let claimed = claim_one(&store, &queue_name, &task_name).await;
+    store
+        .complete(
+            claimed.id,
+            claimed.attempt,
+            claimed.lease_token.unwrap(),
+            Some(&json!("reconnected")),
+        )
+        .await
+        .unwrap();
+
+    let outcomes = timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap();
+    assert!(matches!(
+        &outcomes[0],
+        TaskResultWait::Ready(result) if result.result == Some(json!("reconnected"))
+    ));
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+        .execute(store.pool())
+        .await
+        .unwrap();
 }

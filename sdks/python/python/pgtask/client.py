@@ -339,6 +339,7 @@ class Client:
         listener_url: str | None = None,
         max_query_connections: int = 10,
         max_listener_connections: int = 1,
+        acquire_timeout: float | None = None,
     ) -> Client:
         return cls(
             await _native.Client.connect(
@@ -346,6 +347,7 @@ class Client:
                 listener_url=listener_url,
                 max_query_connections=max_query_connections,
                 max_listener_connections=max_listener_connections,
+                acquire_timeout=acquire_timeout,
             )
         )
 
@@ -370,9 +372,23 @@ class Client:
         result = await self._native.task_result(task_id)
         return TaskResult.from_native(result) if result is not None else None
 
+    async def task_results(self, tasks: Sequence[str | TaskHandle[Any]]) -> list[TaskResult[Any] | None]:
+        task_ids = [task.id if isinstance(task, TaskHandle) else task for task in tasks]
+        results = await self._native.task_results(task_ids)
+        return [TaskResult.from_native(result) if result is not None else None for result in results]
+
     async def wait_result(self, task_id: str, timeout: float | None = None) -> TaskResult[Any] | None:
         result = await self._native.wait_result(task_id, timeout)
         return TaskResult.from_native(result) if result is not None else None
+
+    async def wait_results(
+        self,
+        tasks: Sequence[str | TaskHandle[Any]],
+        timeout: float | None = None,
+    ) -> list[TaskResult[Any] | None]:
+        task_ids = [task.id if isinstance(task, TaskHandle) else task for task in tasks]
+        results = await self._native.wait_results(task_ids, timeout)
+        return [TaskResult.from_native(result) if result is not None else None for result in results]
 
     def watch_task(self, task_id: str) -> AsyncIterator[TaskUpdate[Any]]:
         return _TaskUpdates(self._native, task_id)
@@ -479,6 +495,7 @@ class Worker:
         listener_url: str | None = None,
         max_query_connections: int = 10,
         max_listener_connections: int = 1,
+        acquire_timeout: float | None = None,
         retention_enabled: bool = True,
         retention_batch_size: int = 100,
         retention_interval: float = 60.0,
@@ -508,6 +525,7 @@ class Worker:
                 "listener_url": listener_url,
                 "max_query_connections": max_query_connections,
                 "max_listener_connections": max_listener_connections,
+                "acquire_timeout": acquire_timeout,
                 "retention_enabled": retention_enabled,
                 "retention_batch_size": retention_batch_size,
                 "retention_interval": retention_interval,

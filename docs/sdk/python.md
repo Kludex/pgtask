@@ -177,7 +177,7 @@ while True:
     `watch` reads checkpoints with `pgtask.task_checkpoints`, which migration `0016` adds and grants to the producer
     role. On an older schema the first update raises `RuntimeError`, because the function does not exist yet.
 
-The query and listener endpoints default to the same URL. Set `listener_url` when queries use a transaction-pooling proxy. The listener endpoint must support PostgreSQL sessions. `max_query_connections` defaults to 10. `max_listener_connections` defaults to 1 because the Rust engine multiplexes subscriptions.
+The query and listener endpoints default to the same URL. Set `listener_url` when queries use a transaction-pooling proxy. The listener endpoint must support PostgreSQL sessions. `max_query_connections` defaults to 10, `max_listener_connections` defaults to 1 because the Rust engine multiplexes subscriptions, and `acquire_timeout` configures how long a query waits for a free pool connection before timing out (defaults to 30 seconds).
 
 The client injects the active Python OpenTelemetry context into task headers. The worker restores that context around the Python handler. Database cancellation cancels the Python coroutine and runs its `finally` blocks.
 
@@ -211,6 +211,10 @@ asyncio.run(main())
 
 `enqueue_many` preserves request order. PostgreSQL accepts the complete batch in one transaction, so another session
 never sees a partial batch.
+
+Use `client.task_results(tasks)` to inspect a batch of tasks in one round trip without waiting, or
+`client.wait_results(tasks, timeout=30)` to wait for every task in the batch over a single listener subscription and
+batched result reads.
 
 ## Run a durable workflow
 

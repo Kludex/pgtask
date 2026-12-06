@@ -123,6 +123,7 @@ struct PythonWorkerOptions {
     listener_url: Option<String>,
     max_query_connections: u32,
     max_listener_connections: u32,
+    acquire_timeout: Option<f64>,
     retention_enabled: bool,
     retention_batch_size: u16,
     retention_interval: f64,
@@ -149,19 +150,21 @@ impl Drop for PythonFutureGuard {
 #[pymethods]
 impl PythonClient {
     #[staticmethod]
-    #[pyo3(signature = (database_url, *, listener_url=None, max_query_connections=10, max_listener_connections=1))]
+    #[pyo3(signature = (database_url, *, listener_url=None, max_query_connections=10, max_listener_connections=1, acquire_timeout=None))]
     fn connect(
         py: Python<'_>,
         database_url: String,
         listener_url: Option<String>,
         max_query_connections: u32,
         max_listener_connections: u32,
+        acquire_timeout: Option<f64>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let config = store_config(
             database_url,
             listener_url,
             max_query_connections,
             max_listener_connections,
+            acquire_timeout,
         )?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let store = Store::connect_with_config(&config).await.map_err(runtime_error)?;
@@ -222,6 +225,19 @@ impl PythonClient {
         })
     }
 
+    fn task_results<'py>(&self, py: Python<'py>, task_ids: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let task_ids = task_ids
+            .into_iter()
+            .map(|task_id| task_id.parse())
+            .collect::<Result<Vec<TaskId>, _>>()
+            .map_err(value_error)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let results = store.task_results(&task_ids).await.map_err(runtime_error)?;
+            results_to_python(results)
+        })
+    }
+
     fn wait_result<'py>(&self, py: Python<'py>, task_id: &str, timeout: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
         let store = self.store.clone();
         let task_id = task_id.parse().map_err(value_error)?;
@@ -237,6 +253,38 @@ impl PythonClient {
                 TaskResultWait::Ready(result) => result_to_python(Some(result)),
                 TaskResultWait::NotFound | TaskResultWait::TimedOut => result_to_python(None),
             }
+        })
+    }
+
+    fn wait_results<'py>(
+        &self,
+        py: Python<'py>,
+        task_ids: Vec<String>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let task_ids = task_ids
+            .into_iter()
+            .map(|task_id| task_id.parse())
+            .collect::<Result<Vec<TaskId>, _>>()
+            .map_err(value_error)?;
+        let timeout = timeout
+            .map(|seconds| Duration::try_from_secs_f64(seconds).map_err(value_error))
+            .transpose()?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let results = store
+                .wait_for_task_results(&task_ids, timeout)
+                .await
+                .map_err(runtime_error)?;
+            results_to_python(
+                results
+                    .into_iter()
+                    .map(|wait| match wait {
+                        TaskResultWait::Ready(result) => Some(result),
+                        TaskResultWait::NotFound | TaskResultWait::TimedOut => None,
+                    })
+                    .collect(),
+            )
         })
     }
 
@@ -481,6 +529,7 @@ impl PythonWorker {
                 options.listener_url,
                 options.max_query_connections,
                 options.max_listener_connections,
+                options.acquire_timeout,
             )?,
             handlers: Mutex::new(Vec::new()),
             lease_duration: Duration::try_from_secs_f64(options.lease_duration).map_err(value_error)?,
@@ -622,6 +671,7 @@ fn store_config(
     listener_url: Option<String>,
     max_query_connections: u32,
     max_listener_connections: u32,
+    acquire_timeout: Option<f64>,
 ) -> PyResult<StoreConfig> {
     let mut config = StoreConfig::new(database_url)
         .with_query_connections(
@@ -634,6 +684,12 @@ fn store_config(
         );
     if let Some(listener_url) = listener_url {
         config = config.with_listener_url(listener_url);
+    }
+    if let Some(seconds) = acquire_timeout {
+        let timeout = Some(Duration::try_from_secs_f64(seconds).map_err(value_error)?)
+            .filter(|timeout| !timeout.is_zero())
+            .ok_or_else(|| PyValueError::new_err("acquire_timeout must be positive"))?;
+        config = config.with_acquire_timeout(timeout);
     }
     Ok(config)
 }
@@ -738,6 +794,21 @@ fn result_to_python(result: Option<TaskResult>) -> PyResult<Py<PyAny>> {
             pythonize(py, &value).map(Bound::unbind).map_err(value_error)
         }
         None => Ok(py.None()),
+    })
+}
+
+fn results_to_python(results: Vec<Option<TaskResult>>) -> PyResult<Vec<Py<PyAny>>> {
+    Python::attach(|py| {
+        results
+            .into_iter()
+            .map(|result| match result {
+                Some(result) => {
+                    let value = serde_json::to_value(result).map_err(runtime_error)?;
+                    pythonize(py, &value).map(Bound::unbind).map_err(value_error)
+                }
+                None => Ok(py.None()),
+            })
+            .collect()
     })
 }
 
