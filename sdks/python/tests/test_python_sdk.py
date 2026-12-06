@@ -25,8 +25,8 @@ from pgtask import (
     BatchTransactionConnection,
     Client,
     EnqueueRequest,
+    ExponentialBackoff,
     JSONValue,
-    RetryPolicy,
     Task,
     TaskRegistry,
     TaskUpdate,
@@ -47,10 +47,9 @@ def test_public_python_contract() -> None:
         "Checkpoint",
         "Client",
         "EnqueueRequest",
+        "ExponentialBackoff",
         "JSONValue",
         "NonRetryableError",
-        "RetryKind",
-        "RetryPolicy",
         "Task",
         "TaskDefinition",
         "TaskHandle",
@@ -73,7 +72,6 @@ def test_public_python_contract() -> None:
         "name",
         "handler_version",
         "retry_delay",
-        "retry_policy",
     )
     assert tuple(inspect.signature(Client.connect).parameters) == (
         "database_url",
@@ -1167,80 +1165,45 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
 
 
 @pytest.mark.anyio
-async def test_python_worker_supports_retry_policies() -> None:
-    with pytest.raises(ValueError, match="never retry policy"):
-        RetryPolicy(kind="never", base_delay=1.0)
-    with pytest.raises(ValueError, match="fixed retry delay"):
-        RetryPolicy.fixed(-1.0)
-    with pytest.raises(ValueError, match="fixed retry policy"):
-        RetryPolicy(kind="fixed", base_delay=1.0, factor=2)
-    with pytest.raises(ValueError, match="exponential base_delay"):
-        RetryPolicy.exponential(base_delay=-1.0)
-    with pytest.raises(ValueError, match="exponential factor"):
-        RetryPolicy.exponential(factor=0)
-    with pytest.raises(ValueError, match="exponential max_delay"):
-        RetryPolicy.exponential(base_delay=5.0, max_delay=1.0)
-    with pytest.raises(ValueError, match="unsupported retry policy kind"):
-        RetryPolicy(kind=cast(Any, "linear"))
+async def test_python_worker_supports_exponential_backoff() -> None:
+    with pytest.raises(ValueError, match="base_delay"):
+        ExponentialBackoff(base_delay=-1.0)
+    with pytest.raises(ValueError, match="factor"):
+        ExponentialBackoff(factor=0)
+    with pytest.raises(ValueError, match="max_delay"):
+        ExponentialBackoff(base_delay=5.0, max_delay=1.0)
 
     database_url = os.environ["PGTASK_DATABASE_URL"]
     client = await Client.connect(database_url)
     await client.migrate()
-    queue_name = f"python-retry-policy-{os.urandom(8).hex()}"
+    queue_name = f"python-backoff-{os.urandom(8).hex()}"
     registry = TaskRegistry(queue_name)
 
-    with pytest.raises(ValueError, match="not both"):
-        registry.task("conflict", retry_delay=1.0, retry_policy=RetryPolicy.never())
-
-    exp_attempts: list[int] = []
-    fixed_attempts: list[int] = []
-    never_attempts: list[int] = []
+    attempts: list[int] = []
 
     @registry.task(
         "python.exponential",
-        retry_policy=RetryPolicy.exponential(base_delay=0.005, factor=2, max_delay=0.02),
+        retry_delay=ExponentialBackoff(base_delay=0.005, factor=2, max_delay=0.02),
     )
     async def exp_task(task: Task, payload: None) -> int:
         assert payload is None
-        exp_attempts.append(task.attempt)
+        attempts.append(task.attempt)
         if task.attempt < 3:
             raise RuntimeError("rate limited")
         return task.attempt
 
-    @registry.task("python.fixed-policy", retry_policy=RetryPolicy.fixed(0.005))
-    async def fixed_task(task: Task, payload: None) -> int:
-        assert payload is None
-        fixed_attempts.append(task.attempt)
-        if task.attempt == 1:
-            raise RuntimeError("transient")
-        return task.attempt
+    handle = await client.enqueue(exp_task.request(None))
 
-    @registry.task("python.never-policy", retry_policy=RetryPolicy.never())
-    async def never_task(task: Task, payload: None) -> int:
-        assert payload is None
-        never_attempts.append(task.attempt)
-        raise RuntimeError("stop immediately")
-
-    exp_handle = await client.enqueue(exp_task.request(None))
-    fixed_handle = await client.enqueue(fixed_task.request(None))
-    never_handle = await client.enqueue(never_task.request(None))
-
-    worker = Worker(database_url, registry, concurrency=3, poll_interval=30.0)
+    worker = Worker(database_url, registry, concurrency=2, poll_interval=30.0)
     running = asyncio.create_task(worker.run())
     try:
-        exp_result = await exp_handle.result(timeout=5.0)
-        fixed_result = await fixed_handle.result(timeout=5.0)
-        never_result = await never_handle.result(timeout=5.0)
+        result = await handle.result(timeout=5.0)
     finally:
         worker.shutdown()
         await running
 
-    assert exp_result is not None and exp_result.state == "succeeded" and exp_result.result == 3
-    assert fixed_result is not None and fixed_result.state == "succeeded" and fixed_result.result == 2
-    assert never_result is not None and never_result.state == "failed"
-    assert exp_attempts == [1, 2, 3]
-    assert fixed_attempts == [1, 2]
-    assert never_attempts == [1]
+    assert result is not None and result.state == "succeeded" and result.result == 3
+    assert attempts == [1, 2, 3]
 
     async with await AsyncConnection.connect(database_url) as connection:
         cursor = await connection.execute(
@@ -1248,13 +1211,8 @@ async def test_python_worker_supports_retry_policies() -> None:
             SELECT task_name, retry_kind, retry_base_delay_milliseconds, retry_factor, retry_max_delay_milliseconds
             FROM pgtask.handler_policies
             WHERE queue_name = %s
-            ORDER BY task_name
             """,
             (queue_name,),
         )
         rows = await cursor.fetchall()
-    assert rows == [
-        ("python.exponential", "exponential", 5, 2, 20),
-        ("python.fixed-policy", "fixed", 5, None, None),
-        ("python.never-policy", "never", None, None, None),
-    ]
+    assert rows == [("python.exponential", "exponential", 5, 2, 20)]
