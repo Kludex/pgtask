@@ -2,30 +2,29 @@
 
 A retry policy belongs to a `(queue, task_name, handler_version)` and is immutable for that identity.
 
-In Python you set it when you register the handler, with `retry_delay` in seconds:
+In Python you set it when you register the handler, with `retry_policy` (or the shorthand `retry_delay` in seconds):
 
 ```python
-@tasks.task("reports.render", retry_delay=1.0)
+from pgtask import RetryPolicy
+
+
+@tasks.task("reports.render", retry_policy=RetryPolicy.exponential(base_delay=1.0, factor=2, max_delay=60.0))
 async def render(task: Task, request: RenderRequest) -> RenderResult:
     ...
 ```
 
-`retry_delay=None` means never retry. The default is `1.0`, so a handler you register without thinking about it retries
-after one second.
+`retry_delay=None` (or `RetryPolicy.never()`) means never retry. The default is `retry_delay=1.0`, so a handler you
+register without thinking about it retries after one second.
 
 ## The policy model
 
-The engine stores one of three policies. Which of them you can reach depends on the client you use:
+The engine stores one of three policies, all reachable from Rust and Python:
 
-| Policy | Delay before the next attempt | Reachable from Python |
+| Policy | Delay before the next attempt | Python |
 | --- | --- | --- |
-| `never` | No retry; the first failure is terminal | `retry_delay=None` |
-| `fixed` | The same delay every time | `retry_delay=<seconds>` |
-| `exponential` | `base_delay × factor ^ (attempt - 1)`, capped at `max_delay` | Not yet |
-
-Exponential backoff exists in the schema and in the Rust worker, but the Python registration API takes a single delay
-and maps it to `fixed`. If you need exponential backoff today, register the handler from Rust or write the policy
-through the SQL protocol.
+| `never` | No retry; the first failure is terminal | `RetryPolicy.never()` or `retry_delay=None` |
+| `fixed` | The same delay every time | `RetryPolicy.fixed(delay)` or `retry_delay=<seconds>` |
+| `exponential` | `base_delay × factor ^ (attempt - 1)`, capped at `max_delay` | `RetryPolicy.exponential(base_delay=..., factor=..., max_delay=...)` |
 
 ## Jitter
 

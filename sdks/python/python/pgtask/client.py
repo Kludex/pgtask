@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -16,10 +17,69 @@ from pgtask import _native
 
 JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
 TaskState: TypeAlias = Literal["pending", "running", "waiting", "succeeded", "failed", "cancelled"]
+RetryKind: TypeAlias = Literal["never", "fixed", "exponential"]
 PayloadT = TypeVar("PayloadT")
 ResultT = TypeVar("ResultT")
 StepT = TypeVar("StepT")
 TaskHandler: TypeAlias = Callable[["Task", PayloadT], Awaitable[ResultT]]
+
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    kind: RetryKind
+    base_delay: float | None = None
+    factor: int | None = None
+    max_delay: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind == "never":
+            if self.base_delay is not None or self.factor is not None or self.max_delay is not None:
+                raise ValueError("never retry policy takes no delay or factor parameters")
+        elif self.kind == "fixed":
+            if self.base_delay is None or not math.isfinite(self.base_delay) or self.base_delay < 0:
+                raise ValueError("fixed retry delay must be a non-negative finite number")
+            if self.factor is not None or self.max_delay is not None:
+                raise ValueError("fixed retry policy takes no factor or max_delay parameters")
+        elif self.kind == "exponential":
+            if self.base_delay is None or not math.isfinite(self.base_delay) or self.base_delay < 0:
+                raise ValueError("exponential base_delay must be a non-negative finite number")
+            if self.factor is None or self.factor <= 0:
+                raise ValueError("exponential factor must be positive")
+            if self.max_delay is None or not math.isfinite(self.max_delay) or self.max_delay < self.base_delay:
+                raise ValueError("exponential max_delay must be a finite number greater than or equal to base_delay")
+        else:
+            raise ValueError(f"unsupported retry policy kind {self.kind!r}")
+
+    @classmethod
+    def never(cls) -> RetryPolicy:
+        return cls(kind="never")
+
+    @classmethod
+    def fixed(cls, delay: float) -> RetryPolicy:
+        return cls(kind="fixed", base_delay=delay)
+
+    @classmethod
+    def exponential(cls, *, base_delay: float = 1.0, factor: int = 2, max_delay: float = 60.0) -> RetryPolicy:
+        return cls(kind="exponential", base_delay=base_delay, factor=factor, max_delay=max_delay)
+
+    def _to_native(self) -> dict[str, Any]:
+        if self.kind == "never":
+            return {"kind": "never"}
+        if self.kind == "fixed":
+            return {"kind": "fixed", "delay": self.base_delay}
+        return {
+            "kind": "exponential",
+            "base_delay": self.base_delay,
+            "factor": self.factor,
+            "max_delay": self.max_delay,
+        }
 
 
 class TransactionCursor(Protocol):
@@ -82,6 +142,7 @@ class TaskDefinition(Generic[PayloadT, ResultT]):
     handler: TaskHandler[PayloadT, ResultT] = field(repr=False)
     handler_version: int = 1
     retry_delay: float | None = 1.0
+    retry_policy: RetryPolicy | None = None
 
     def request(
         self,
@@ -120,10 +181,22 @@ class TaskRegistry:
         name: str,
         *,
         handler_version: int = 1,
-        retry_delay: float | None = 1.0,
+        retry_delay: float | None | _Unset = _UNSET,
+        retry_policy: RetryPolicy | None = None,
     ) -> Callable[[TaskHandler[PayloadT, ResultT]], TaskDefinition[PayloadT, ResultT]]:
+        if retry_policy is not None and not isinstance(retry_delay, _Unset):
+            raise ValueError("pass either retry_delay or retry_policy, not both")
+        resolved_delay = None if retry_policy is not None else (1.0 if isinstance(retry_delay, _Unset) else retry_delay)
+
         def decorator(handler: TaskHandler[PayloadT, ResultT]) -> TaskDefinition[PayloadT, ResultT]:
-            definition = TaskDefinition(name, self.queue_name, handler, handler_version, retry_delay)
+            definition = TaskDefinition(
+                name,
+                self.queue_name,
+                handler,
+                handler_version,
+                resolved_delay,
+                retry_policy,
+            )
             key = (definition.name, definition.handler_version)
             if key in self._definitions:
                 raise ValueError(f"task {definition.name!r} version {definition.handler_version} is already registered")
@@ -530,6 +603,7 @@ class Worker:
                 adapter,
                 definition.handler_version,
                 definition.retry_delay,
+                definition.retry_policy._to_native() if definition.retry_policy is not None else None,
             )
 
     async def run(self) -> None:

@@ -85,6 +85,20 @@ struct RetentionOptions {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PythonRetryPolicy {
+    Never,
+    Fixed {
+        delay: f64,
+    },
+    Exponential {
+        base_delay: f64,
+        factor: u32,
+        max_delay: f64,
+    },
+}
+
+#[derive(Deserialize)]
 struct PythonWorkerOptions {
     concurrency: u16,
     poll_interval: f64,
@@ -477,18 +491,49 @@ impl PythonWorker {
         })
     }
 
-    #[pyo3(signature = (name, function, handler_version=1, retry_delay=1.0))]
+    #[pyo3(signature = (name, function, handler_version=1, retry_delay=1.0, retry_policy=None))]
     fn register(
         &self,
         name: &str,
         function: Py<PyAny>,
         handler_version: u32,
         retry_delay: Option<f64>,
+        retry_policy: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let retry_policy = retry_delay
-            .map(|seconds| Duration::try_from_secs_f64(seconds).map_err(value_error))
-            .transpose()?
-            .map_or(RetryPolicy::Never, |delay| RetryPolicy::Fixed { delay });
+        let retry_policy = if let Some(policy) = retry_policy {
+            match depythonize::<PythonRetryPolicy>(policy).map_err(value_error)? {
+                PythonRetryPolicy::Never => RetryPolicy::Never,
+                PythonRetryPolicy::Fixed { delay } => RetryPolicy::Fixed {
+                    delay: Duration::try_from_secs_f64(delay).map_err(value_error)?,
+                },
+                PythonRetryPolicy::Exponential {
+                    base_delay,
+                    factor,
+                    max_delay,
+                } => {
+                    if factor == 0 {
+                        return Err(PyValueError::new_err("retry_policy factor must be positive"));
+                    }
+                    let base_delay = Duration::try_from_secs_f64(base_delay).map_err(value_error)?;
+                    let max_delay = Duration::try_from_secs_f64(max_delay).map_err(value_error)?;
+                    if max_delay < base_delay {
+                        return Err(PyValueError::new_err(
+                            "retry_policy max_delay must be greater than or equal to base_delay",
+                        ));
+                    }
+                    RetryPolicy::Exponential {
+                        base_delay,
+                        factor,
+                        max_delay,
+                    }
+                }
+            }
+        } else {
+            retry_delay
+                .map(|seconds| Duration::try_from_secs_f64(seconds).map_err(value_error))
+                .transpose()?
+                .map_or(RetryPolicy::Never, |delay| RetryPolicy::Fixed { delay })
+        };
         let handler = PythonHandler {
             function: Arc::new(function),
             name: TaskName::new(name).map_err(value_error)?,
