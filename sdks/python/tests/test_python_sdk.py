@@ -25,6 +25,7 @@ from pgtask import (
     BatchTransactionConnection,
     Client,
     EnqueueRequest,
+    ExponentialBackoff,
     JSONValue,
     Task,
     TaskRegistry,
@@ -46,6 +47,7 @@ def test_public_python_contract() -> None:
         "Checkpoint",
         "Client",
         "EnqueueRequest",
+        "ExponentialBackoff",
         "JSONValue",
         "NonRetryableError",
         "Task",
@@ -1160,3 +1162,74 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
     assert all(item == ("openrouter/kimi-k2.6", 2) for item in seen)
     assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is True
     assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is False
+
+
+@pytest.mark.anyio
+async def test_python_worker_supports_exponential_backoff() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+
+    queue_name = f"python-backoff-{os.urandom(8).hex()}"
+    registry = TaskRegistry(queue_name)
+
+    attempts: list[int] = []
+
+    @registry.task(
+        "python.exponential",
+        retry_delay={"base_delay": 0.005, "factor": 2, "max_delay": 0.02},
+    )
+    async def exp_task(task: Task, payload: None) -> int:
+        assert payload is None
+        attempts.append(task.attempt)
+        if task.attempt < 3:
+            raise RuntimeError("rate limited")
+        return task.attempt
+
+    @registry.task("python.exponential-defaults", retry_delay={})
+    async def default_exp_task(task: Task, payload: None) -> int:
+        assert payload is None
+        return task.attempt
+
+    for bad_delay in (
+        ExponentialBackoff(base_delay=-1.0),
+        ExponentialBackoff(factor=0),
+        ExponentialBackoff(base_delay=5.0, max_delay=1.0),
+        cast(ExponentialBackoff, {"unknown": 1}),
+    ):
+        invalid = TaskRegistry()
+        invalid.task("invalid.backoff", retry_delay=bad_delay)(default_exp_task.handler)
+        with pytest.raises(ValueError):
+            Worker(database_url, invalid)
+
+    handle = await client.enqueue(exp_task.request(None))
+    default_handle = await client.enqueue(default_exp_task.request(None))
+
+    worker = Worker(database_url, registry, concurrency=2, poll_interval=30.0)
+    running = asyncio.create_task(worker.run())
+    try:
+        result = await handle.result(timeout=5.0)
+        default_result = await default_handle.result(timeout=5.0)
+    finally:
+        worker.shutdown()
+        await running
+
+    assert result is not None and result.state == "succeeded" and result.result == 3
+    assert default_result is not None and default_result.state == "succeeded" and default_result.result == 1
+    assert attempts == [1, 2, 3]
+
+    async with await AsyncConnection.connect(database_url) as connection:
+        cursor = await connection.execute(
+            """
+            SELECT task_name, retry_kind, retry_base_delay_milliseconds, retry_factor, retry_max_delay_milliseconds
+            FROM pgtask.handler_policies
+            WHERE queue_name = %s
+            ORDER BY task_name
+            """,
+            (queue_name,),
+        )
+        rows = await cursor.fetchall()
+    assert rows == [
+        ("python.exponential", "exponential", 5, 2, 20),
+        ("python.exponential-defaults", "exponential", 1000, 2, 60000),
+    ]

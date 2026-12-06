@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pgtask.client import ExponentialBackoff
 
 class TaskSuspended(Exception): ...
 class NonRetryableError(Exception): ...
@@ -53,7 +56,7 @@ class Worker:
         name: str,
         function: Any,
         handler_version: int = 1,
-        retry_delay: float | None = 1.0,
+        retry_delay: float | ExponentialBackoff | None = None,
     ) -> None: ...
     async def run(self) -> None: ...
     def shutdown(self) -> None: ...

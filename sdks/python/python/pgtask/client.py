@@ -10,7 +10,7 @@ from typing import Any, Generic, TypeVar, cast
 
 from opentelemetry.context import attach, detach
 from opentelemetry.propagate import extract, inject
-from typing_extensions import Literal, Protocol, TypeAlias  # noqa: UP035
+from typing_extensions import Literal, Protocol, TypeAlias, TypedDict  # noqa: UP035
 
 from pgtask import _native
 
@@ -20,6 +20,12 @@ PayloadT = TypeVar("PayloadT")
 ResultT = TypeVar("ResultT")
 StepT = TypeVar("StepT")
 TaskHandler: TypeAlias = Callable[["Task", PayloadT], Awaitable[ResultT]]
+
+
+class ExponentialBackoff(TypedDict, total=False):
+    base_delay: float
+    factor: int
+    max_delay: float
 
 
 class TransactionCursor(Protocol):
@@ -81,7 +87,7 @@ class TaskDefinition(Generic[PayloadT, ResultT]):
     queue_name: str
     handler: TaskHandler[PayloadT, ResultT] = field(repr=False)
     handler_version: int = 1
-    retry_delay: float | None = 1.0
+    retry_delay: float | ExponentialBackoff | None = 1.0
 
     def request(
         self,
@@ -120,7 +126,7 @@ class TaskRegistry:
         name: str,
         *,
         handler_version: int = 1,
-        retry_delay: float | None = 1.0,
+        retry_delay: float | ExponentialBackoff | None = 1.0,
     ) -> Callable[[TaskHandler[PayloadT, ResultT]], TaskDefinition[PayloadT, ResultT]]:
         def decorator(handler: TaskHandler[PayloadT, ResultT]) -> TaskDefinition[PayloadT, ResultT]:
             definition = TaskDefinition(name, self.queue_name, handler, handler_version, retry_delay)
