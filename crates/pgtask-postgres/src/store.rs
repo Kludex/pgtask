@@ -1785,6 +1785,15 @@ impl Store {
         }
     }
 
+    pub async fn admin_retry_task(&self, task_id: TaskId, actor: &str) -> Result<bool, PostgresError> {
+        let retried: bool = sqlx::query_scalar("SELECT pgtask.admin_retry_task($1, $2)")
+            .bind(task_id.as_uuid())
+            .bind(actor)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(retried)
+    }
+
     pub async fn renew_lease(
         &self,
         task_id: TaskId,

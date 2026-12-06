@@ -991,14 +991,8 @@ async fn idempotency_retention_is_independent_from_task_history() {
         Some(TaskState::Failed)
     );
     let actor = format!("idempotency-{suffix}");
-    assert!(
-        sqlx::query_scalar::<_, bool>("SELECT pgtask.admin_retry_task($1, $2)")
-            .bind(reusable_id.as_uuid())
-            .bind(&actor)
-            .fetch_one(store.pool())
-            .await
-            .unwrap()
-    );
+    assert!(store.admin_retry_task(reusable_id, &actor).await.unwrap());
+    assert!(!store.admin_retry_task(reusable_id, &actor).await.unwrap());
     let retried_duplicate = store.enqueue(&reusable_request).await.unwrap();
     assert!(!retried_duplicate.created);
     assert_eq!(retried_duplicate.task_id, reusable_id);

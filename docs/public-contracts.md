@@ -142,6 +142,7 @@ The CLI covers migration, health, and administrative operations:
 pgtask --database-url "$PGTASK_DATABASE_URL" health
 pgtask --database-url "$PGTASK_DATABASE_URL" migrate
 pgtask --database-url "$PGTASK_DATABASE_URL" queue put emails
+pgtask --database-url "$PGTASK_DATABASE_URL" retry <task-id> --actor ops
 ```
 
 The command names, option names, exit status, and documented stdout are public. Human-readable database errors on stderr may gain detail without a breaking release.

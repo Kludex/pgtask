@@ -19,6 +19,7 @@ fn help_describes_the_administrative_commands() {
     assert!(stdout.contains("migrate"));
     assert!(stdout.contains("queue"));
     assert!(stdout.contains("cancel"));
+    assert!(stdout.contains("retry"));
     assert!(stdout.contains("retention"));
     assert!(stdout.contains("configure-grants"));
 
@@ -128,6 +129,57 @@ async fn cancels_a_task_through_the_cli() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!("task {task_id} cancelled\n")
+    );
+}
+
+#[tokio::test]
+async fn retries_a_task_through_the_cli() {
+    let Ok(database_url) = std::env::var("PGTASK_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let task_id = store
+        .enqueue(&EnqueueRequest::new(
+            TaskName::new(format!("cli-retry-{}", TaskId::new())).unwrap(),
+            json!({}),
+        ))
+        .await
+        .unwrap()
+        .task_id;
+    assert!(store.cancel(task_id).await.unwrap());
+
+    let actor = format!("cli-ops-{}", TaskId::new());
+    let retried = Command::new(env!("CARGO_BIN_EXE_pgtask"))
+        .args(["retry", &task_id.to_string(), "--actor", &actor])
+        .env("PGTASK_DATABASE_URL", &database_url)
+        .output()
+        .unwrap();
+
+    assert!(retried.status.success(), "{}", String::from_utf8_lossy(&retried.stderr));
+    assert_eq!(
+        String::from_utf8(retried.stdout).unwrap(),
+        format!("task {task_id} retried\n")
+    );
+    assert_eq!(
+        store.task_result(task_id).await.unwrap().unwrap().state,
+        pgtask::core::TaskState::Pending
+    );
+
+    let not_retryable = Command::new(env!("CARGO_BIN_EXE_pgtask"))
+        .args(["retry", &task_id.to_string()])
+        .env("PGTASK_DATABASE_URL", &database_url)
+        .output()
+        .unwrap();
+
+    assert!(
+        not_retryable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&not_retryable.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(not_retryable.stdout).unwrap(),
+        format!("task {task_id} is not retryable\n")
     );
 }
 
