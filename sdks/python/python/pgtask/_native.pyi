@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 class TaskSuspended(Exception): ...
@@ -53,7 +54,7 @@ class Worker:
         name: str,
         function: Any,
         handler_version: int = 1,
-        retry_delay: float | dict[str, Any] | None = None,
+        retry_delay: float | Mapping[str, Any] | None = None,
     ) -> None: ...
     async def run(self) -> None: ...
     def shutdown(self) -> None: ...

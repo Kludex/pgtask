@@ -5,16 +5,14 @@ A retry policy belongs to a `(queue, task_name, handler_version)` and is immutab
 In Python you set it when you register the handler, with `retry_delay`:
 
 ```python
-from pgtask import ExponentialBackoff
-
-
-@tasks.task("reports.render", retry_delay=ExponentialBackoff(base_delay=1.0, factor=2, max_delay=60.0))
+@tasks.task("reports.render", retry_delay={"base_delay": 1.0, "factor": 2, "max_delay": 60.0})
 async def render(task: Task, request: RenderRequest) -> RenderResult:
     ...
 ```
 
 `retry_delay=None` means never retry. The default is `1.0`, so a handler you register without thinking about it retries
-after one second.
+after one second. Passing an `ExponentialBackoff` dict omits any key you want to leave at its default
+(`base_delay=1.0`, `factor=2`, `max_delay=60.0`).
 
 ## The policy model
 
@@ -24,7 +22,7 @@ The engine stores one of three policies, all reachable from Rust and Python:
 | --- | --- | --- |
 | `never` | No retry; the first failure is terminal | `retry_delay=None` |
 | `fixed` | The same delay every time | `retry_delay=<seconds>` |
-| `exponential` | `base_delay × factor ^ (attempt - 1)`, capped at `max_delay` | `retry_delay=ExponentialBackoff(base_delay=..., factor=..., max_delay=...)` |
+| `exponential` | `base_delay × factor ^ (attempt - 1)`, capped at `max_delay` | `retry_delay={"base_delay": ..., "factor": ..., "max_delay": ...}` |
 
 ## Jitter
 

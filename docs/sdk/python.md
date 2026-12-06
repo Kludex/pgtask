@@ -49,8 +49,9 @@ The worker fills its available handler slots with one claim per queue, up to `co
 `TaskRegistry` is explicit worker configuration. It owns one logical queue and does not discover modules or use global state. The decorator returns a `TaskDefinition`, so producers can import `render` without repeating its durable name, queue, handler version, payload type, or result type.
 
 Set `handler_version` when a long-lived task changes its durable protocol. An exception is retryable by default. Pass
-`retry_delay=None` for a terminal failure on the first exception, a number of seconds for a fixed delay, or
-`retry_delay=ExponentialBackoff(base_delay=1.0, factor=2, max_delay=60.0)` for exponential backoff with full jitter.
+`retry_delay=None` for a terminal failure on the first exception, a number of seconds for a fixed delay, or an
+`ExponentialBackoff` dict such as `retry_delay={"base_delay": 1.0, "factor": 2, "max_delay": 60.0}` for exponential
+backoff with full jitter.
 
 To fail a task terminally for one kind of error, such as an invalid payload or a deleted resource, raise `pgtask.NonRetryableError`, a subclass of it, an exception raised `from` one, or an exception group that holds one:
 

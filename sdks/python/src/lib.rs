@@ -84,15 +84,34 @@ struct RetentionOptions {
     interval: Duration,
 }
 
+const fn default_backoff_base_delay() -> f64 {
+    1.0
+}
+
+const fn default_backoff_factor() -> u32 {
+    2
+}
+
+const fn default_backoff_max_delay() -> f64 {
+    60.0
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PythonExponentialBackoff {
+    #[serde(default = "default_backoff_base_delay")]
+    base_delay: f64,
+    #[serde(default = "default_backoff_factor")]
+    factor: u32,
+    #[serde(default = "default_backoff_max_delay")]
+    max_delay: f64,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PythonRetryDelay {
     Fixed(f64),
-    Exponential {
-        base_delay: f64,
-        factor: u32,
-        max_delay: f64,
-    },
+    Exponential(PythonExponentialBackoff),
 }
 
 #[derive(Deserialize)]
@@ -502,11 +521,11 @@ impl PythonWorker {
                 PythonRetryDelay::Fixed(delay) => RetryPolicy::Fixed {
                     delay: Duration::try_from_secs_f64(delay).map_err(value_error)?,
                 },
-                PythonRetryDelay::Exponential {
+                PythonRetryDelay::Exponential(PythonExponentialBackoff {
                     base_delay,
                     factor,
                     max_delay,
-                } => {
+                }) => {
                     if factor == 0 {
                         return Err(PyValueError::new_err("factor must be positive"));
                     }

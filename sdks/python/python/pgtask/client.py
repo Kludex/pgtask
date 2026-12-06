@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -11,7 +10,7 @@ from typing import Any, Generic, TypeVar, cast
 
 from opentelemetry.context import attach, detach
 from opentelemetry.propagate import extract, inject
-from typing_extensions import Literal, Protocol, TypeAlias  # noqa: UP035
+from typing_extensions import Literal, Protocol, TypeAlias, TypedDict  # noqa: UP035
 
 from pgtask import _native
 
@@ -23,19 +22,10 @@ StepT = TypeVar("StepT")
 TaskHandler: TypeAlias = Callable[["Task", PayloadT], Awaitable[ResultT]]
 
 
-@dataclass(frozen=True)
-class ExponentialBackoff:
-    base_delay: float = 1.0
-    factor: int = 2
-    max_delay: float = 60.0
-
-    def __post_init__(self) -> None:
-        if not math.isfinite(self.base_delay) or self.base_delay < 0:
-            raise ValueError("base_delay must be a non-negative finite number")
-        if self.factor <= 0:
-            raise ValueError("factor must be positive")
-        if not math.isfinite(self.max_delay) or self.max_delay < self.base_delay:
-            raise ValueError("max_delay must be a finite number greater than or equal to base_delay")
+class ExponentialBackoff(TypedDict, total=False):
+    base_delay: float
+    factor: int
+    max_delay: float
 
 
 class TransactionCursor(Protocol):
@@ -541,20 +531,11 @@ class Worker:
                     _current_task.reset(current)
                     detach(token)
 
-            native_retry_delay: float | dict[str, Any] | None = (
-                {
-                    "base_delay": definition.retry_delay.base_delay,
-                    "factor": definition.retry_delay.factor,
-                    "max_delay": definition.retry_delay.max_delay,
-                }
-                if isinstance(definition.retry_delay, ExponentialBackoff)
-                else definition.retry_delay
-            )
             self._native.register(
                 definition.name,
                 adapter,
                 definition.handler_version,
-                native_retry_delay,
+                definition.retry_delay,
             )
 
     async def run(self) -> None:
