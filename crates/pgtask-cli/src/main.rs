@@ -30,6 +30,11 @@ enum Command {
     Cancel {
         task_id: TaskId,
     },
+    Retry {
+        task_id: TaskId,
+        #[arg(long, default_value = "cli")]
+        actor: String,
+    },
     Retention {
         queue: String,
         #[arg(long, default_value_t = 1_000)]
@@ -107,6 +112,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 println!("task {task_id} cancelled");
             } else {
                 println!("task {task_id} is not cancellable");
+            }
+        }
+        Command::Retry { task_id, actor } => {
+            if store.admin_retry_task(task_id, &actor).await? {
+                println!("task {task_id} retried");
+            } else {
+                println!("task {task_id} is not retryable");
             }
         }
         Command::Retention { queue, limit } => {
