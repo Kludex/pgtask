@@ -76,6 +76,7 @@ def test_public_python_contract() -> None:
         "listener_url",
         "max_query_connections",
         "max_listener_connections",
+        "acquire_timeout",
     )
     assert tuple(inspect.signature(Worker).parameters) == (
         "database_url",
@@ -87,6 +88,7 @@ def test_public_python_contract() -> None:
         "listener_url",
         "max_query_connections",
         "max_listener_connections",
+        "acquire_timeout",
         "retention_enabled",
         "retention_batch_size",
         "retention_interval",
@@ -1160,3 +1162,54 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
     assert all(item == ("openrouter/kimi-k2.6", 2) for item in seen)
     assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is True
     assert await client.delete_concurrency_limit(queue_name, "openrouter/kimi-k2.6") is False
+
+
+@pytest.mark.anyio
+async def test_batch_results_and_acquire_timeout() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    with pytest.raises(ValueError, match="acquire_timeout must be positive"):
+        await Client.connect(database_url, acquire_timeout=0.0)
+    with pytest.raises(ValueError):
+        await Client.connect(database_url, acquire_timeout=-1.0)
+
+    client = await Client.connect(database_url, max_query_connections=2, acquire_timeout=5.0)
+    await client.migrate()
+    queue_name = f"python-batch-results-{os.urandom(8).hex()}"
+    registry = TaskRegistry(queue_name)
+
+    @registry.task("python.square")
+    async def square(task: Task, payload: int) -> int:
+        assert task.queue_name == queue_name
+        return payload * payload
+
+    with pytest.raises(ValueError, match="acquire_timeout must be positive"):
+        Worker(database_url, registry, acquire_timeout=0.0)
+
+    handles = await client.enqueue_many([square.request(index) for index in range(6)])
+    missing_id = "00000000-0000-0000-0000-000000000000"
+
+    initial = await client.task_results([handles[0], handles[1].id, missing_id])
+    assert initial[0] is not None and initial[0].state == "pending"
+    assert initial[1] is not None and initial[1].state == "pending"
+    assert initial[2] is None
+
+    timed_out = await client.wait_results([handles[0], missing_id], timeout=0.05)
+    assert timed_out == [None, None]
+
+    worker = Worker(database_url, registry, concurrency=3, acquire_timeout=5.0)
+    running = asyncio.create_task(worker.run())
+    try:
+        results = await client.wait_results([*handles, missing_id], timeout=5.0)
+    finally:
+        worker.shutdown()
+        await running
+
+    assert len(results) == 7
+    for index, result in enumerate(results[:6]):
+        assert result is not None
+        assert result.state == "succeeded"
+        assert result.result == index * index
+    assert results[6] is None
+
+    fetched = await client.task_results(handles)
+    assert fetched == results[:6]

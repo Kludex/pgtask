@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
-    sync::Arc,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,7 +21,7 @@ use sqlx::{
 };
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, info_span, warn};
 use uuid::Uuid;
 
@@ -26,6 +29,9 @@ static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 
 const UNDEFINED_SCHEMA: &str = "3F000";
 const CHECKPOINT_NOTIFICATION_BATCH: usize = 4_096;
+const RESULT_QUERY_BATCH_SIZE: usize = 4_096;
+const SINGLE_FILTER_SUBSCRIBER_CAPACITY: usize = 16;
+const MULTI_FILTER_SUBSCRIBER_CAPACITY: usize = 1_024;
 const CHECKPOINT_NOTIFICATION_DELAY: Duration = Duration::from_millis(10);
 const TASK_CHANGES_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_CHANGES_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
@@ -53,6 +59,8 @@ pub enum PostgresError {
     InvalidRetentionLimit,
     #[error("lease duration must be greater than zero")]
     InvalidLeaseDuration,
+    #[error("acquire timeout must be greater than zero")]
+    InvalidAcquireTimeout,
     #[error("demand sample interval must be greater than zero")]
     InvalidSampleInterval,
     #[error("at least one handler capability is required")]
@@ -132,6 +140,7 @@ pub struct StoreConfig {
     listener_url: String,
     query_connections: NonZeroU32,
     listener_connections: NonZeroU32,
+    acquire_timeout: Option<Duration>,
 }
 
 impl StoreConfig {
@@ -142,6 +151,7 @@ impl StoreConfig {
             database_url,
             query_connections: NonZeroU32::new(10).expect("10 is nonzero"),
             listener_connections: NonZeroU32::MIN,
+            acquire_timeout: None,
         }
     }
 
@@ -160,6 +170,12 @@ impl StoreConfig {
     #[must_use]
     pub const fn with_listener_connections(mut self, connections: NonZeroU32) -> Self {
         self.listener_connections = connections;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.acquire_timeout = Some(timeout);
         self
     }
 }
@@ -189,43 +205,63 @@ impl Notification {
 
 #[derive(Debug)]
 pub struct ReadyListener {
+    id: u64,
     filters: HashMap<String, Option<String>>,
-    receiver: broadcast::Receiver<NotificationEvent>,
+    receiver: mpsc::Receiver<NotificationEvent>,
+    lagged: Arc<AtomicBool>,
+    routes: Arc<Mutex<NotificationRoutes>>,
+}
+
+impl Drop for ReadyListener {
+    fn drop(&mut self) {
+        lock_routes(&self.routes).unregister(self.id, &self.filters);
+    }
 }
 
 impl ReadyListener {
-    fn matches(&self, notification: &Notification) -> bool {
-        self.filters
-            .get(notification.channel())
-            .is_some_and(|payload| payload.as_ref().is_none_or(|payload| payload == notification.payload()))
+    pub async fn recv(&mut self) -> Result<Notification, PostgresError> {
+        if self.lagged.swap(false, Ordering::AcqRel) {
+            return Err(PostgresError::NotificationReconnected);
+        }
+        decode_notification_event(self.receiver.recv().await)
     }
 
-    pub async fn recv(&mut self) -> Result<Notification, PostgresError> {
-        loop {
-            match self.receiver.recv().await {
-                Ok(NotificationEvent::Ready(notification)) if self.matches(&notification) => {
-                    return Ok(notification);
-                }
-                Ok(NotificationEvent::Ready(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Ok(NotificationEvent::Disconnected(error)) => return Err(PostgresError::Notification(error)),
-                Ok(NotificationEvent::Reconnected) => return Err(PostgresError::NotificationReconnected),
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(PostgresError::Notification("notification hub stopped".to_owned()));
+    async fn recv_batch(&mut self, max_batch: usize) -> Result<Vec<Notification>, PostgresError> {
+        let mut batch = vec![self.recv().await?];
+        while batch.len() < max_batch {
+            if self.lagged.swap(false, Ordering::AcqRel) {
+                return Err(PostgresError::NotificationReconnected);
+            }
+            match self.receiver.try_recv() {
+                Ok(event) => batch.push(decode_notification_event(Some(event))?),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(decode_notification_event(None).unwrap_err());
                 }
             }
         }
+        Ok(batch)
     }
 
     // Unlike recv(), a change listener treats a buffer overrun as a wakeup: the caller
     // reads current state, so it doesn't need the notifications it missed.
     async fn recv_change(&mut self) -> bool {
-        loop {
-            match self.receiver.recv().await {
-                Ok(NotificationEvent::Ready(notification)) if !self.matches(&notification) => {}
-                Ok(NotificationEvent::Disconnected(_)) | Err(broadcast::error::RecvError::Closed) => return false,
-                _ => return true,
-            }
+        if self.lagged.swap(false, Ordering::AcqRel) {
+            return true;
         }
+        match self.receiver.recv().await {
+            Some(NotificationEvent::Disconnected(_)) | None => false,
+            Some(NotificationEvent::Ready(_) | NotificationEvent::Reconnected) => true,
+        }
+    }
+}
+
+fn decode_notification_event(event: Option<NotificationEvent>) -> Result<Notification, PostgresError> {
+    match event {
+        Some(NotificationEvent::Ready(notification)) => Ok(notification),
+        Some(NotificationEvent::Disconnected(error)) => Err(PostgresError::Notification(error)),
+        Some(NotificationEvent::Reconnected) => Err(PostgresError::NotificationReconnected),
+        None => Err(PostgresError::Notification("notification hub stopped".to_owned())),
     }
 }
 
@@ -276,9 +312,116 @@ enum NotificationEvent {
 }
 
 #[derive(Debug)]
+struct Subscriber {
+    sender: mpsc::Sender<NotificationEvent>,
+    lagged: Arc<AtomicBool>,
+}
+
+impl Subscriber {
+    fn deliver(&self, event: NotificationEvent) {
+        if matches!(self.sender.try_send(event), Err(mpsc::error::TrySendError::Full(_))) {
+            self.lagged.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NotificationRoutes {
+    next_id: u64,
+    subscribers: HashMap<u64, Subscriber>,
+    exact: HashMap<(String, String), Vec<u64>>,
+    wildcard: HashMap<String, Vec<u64>>,
+    listened: HashSet<String>,
+    connected: bool,
+}
+
+impl NotificationRoutes {
+    fn register(
+        &mut self,
+        filters: &HashMap<String, Option<String>>,
+        sender: mpsc::Sender<NotificationEvent>,
+        lagged: Arc<AtomicBool>,
+    ) -> (u64, Vec<String>) {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.subscribers.insert(id, Subscriber { sender, lagged });
+        let mut missing = Vec::new();
+        for (channel, payload) in filters {
+            match payload {
+                Some(payload) => self
+                    .exact
+                    .entry((channel.clone(), payload.clone()))
+                    .or_default()
+                    .push(id),
+                None => self.wildcard.entry(channel.clone()).or_default().push(id),
+            }
+            if !self.connected || !self.listened.contains(channel) {
+                missing.push(channel.clone());
+            }
+        }
+        (id, missing)
+    }
+
+    fn unregister(&mut self, id: u64, filters: &HashMap<String, Option<String>>) {
+        self.subscribers.remove(&id);
+        for (channel, payload) in filters {
+            match payload {
+                Some(payload) => {
+                    let key = (channel.clone(), payload.clone());
+                    if let Some(entries) = self.exact.get_mut(&key) {
+                        entries.retain(|entry| *entry != id);
+                        if entries.is_empty() {
+                            self.exact.remove(&key);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(entries) = self.wildcard.get_mut(channel) {
+                        entries.retain(|entry| *entry != id);
+                        if entries.is_empty() {
+                            self.wildcard.remove(channel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_notification(&self, notification: &Notification) {
+        if let Some(ids) = self
+            .exact
+            .get(&(notification.channel.clone(), notification.payload.clone()))
+        {
+            for id in ids {
+                if let Some(subscriber) = self.subscribers.get(id) {
+                    subscriber.deliver(NotificationEvent::Ready(notification.clone()));
+                }
+            }
+        }
+        if let Some(ids) = self.wildcard.get(&notification.channel) {
+            for id in ids {
+                if let Some(subscriber) = self.subscribers.get(id) {
+                    subscriber.deliver(NotificationEvent::Ready(notification.clone()));
+                }
+            }
+        }
+    }
+
+    fn dispatch_all(&self, event: &NotificationEvent) {
+        for subscriber in self.subscribers.values() {
+            subscriber.deliver(event.clone());
+        }
+    }
+}
+
+fn lock_routes(routes: &Mutex<NotificationRoutes>) -> std::sync::MutexGuard<'_, NotificationRoutes> {
+    routes.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug)]
 struct NotificationHub {
     commands: mpsc::Sender<NotificationCommand>,
-    events: broadcast::Sender<NotificationEvent>,
+    routes: Arc<Mutex<NotificationRoutes>>,
 }
 
 #[derive(Debug)]
@@ -384,25 +527,49 @@ struct SuspendTaskRequest<'a> {
 impl NotificationHub {
     fn start(pool: PgPool) -> Arc<Self> {
         let (commands, receiver) = mpsc::channel(128);
-        let (events, _) = broadcast::channel(1_024);
-        let hub = Arc::new(Self { commands, events });
-        tokio::spawn(run_notification_hub(pool, receiver, hub.events.clone()));
+        let routes = Arc::new(Mutex::new(NotificationRoutes::default()));
+        let hub = Arc::new(Self {
+            commands,
+            routes: Arc::clone(&routes),
+        });
+        tokio::spawn(run_notification_hub(pool, receiver, routes));
         hub
     }
 
     async fn subscribe(&self, filters: HashMap<String, Option<String>>) -> Result<ReadyListener, PostgresError> {
-        let channels = filters.keys().cloned().collect();
-        let receiver = self.events.subscribe();
-        let (ready, confirmation) = oneshot::channel();
-        self.commands
-            .send(NotificationCommand { channels, ready })
-            .await
-            .map_err(|_| PostgresError::Notification("notification hub stopped".to_owned()))?;
-        confirmation
-            .await
-            .map_err(|_| PostgresError::Notification("notification hub stopped".to_owned()))?
-            .map_err(PostgresError::Notification)?;
-        Ok(ReadyListener { filters, receiver })
+        let capacity = if filters.len() == 1 && filters.values().all(Option::is_some) {
+            SINGLE_FILTER_SUBSCRIBER_CAPACITY
+        } else {
+            MULTI_FILTER_SUBSCRIBER_CAPACITY
+        };
+        let (sender, receiver) = mpsc::channel(capacity);
+        let lagged = Arc::new(AtomicBool::new(false));
+        let (id, missing_channels) = {
+            let mut routes = lock_routes(&self.routes);
+            routes.register(&filters, sender, Arc::clone(&lagged))
+        };
+        let listener = ReadyListener {
+            id,
+            filters,
+            receiver,
+            lagged,
+            routes: Arc::clone(&self.routes),
+        };
+        if !missing_channels.is_empty() {
+            let (ready, confirmation) = oneshot::channel();
+            self.commands
+                .send(NotificationCommand {
+                    channels: missing_channels,
+                    ready,
+                })
+                .await
+                .map_err(|_| PostgresError::Notification("notification hub stopped".to_owned()))?;
+            confirmation
+                .await
+                .map_err(|_| PostgresError::Notification("notification hub stopped".to_owned()))?
+                .map_err(PostgresError::Notification)?;
+        }
+        Ok(listener)
     }
 }
 
@@ -444,7 +611,7 @@ async fn notify_checkpoints(pool: PgPool, mut pending: mpsc::Receiver<Uuid>) {
 async fn run_notification_hub(
     pool: PgPool,
     mut commands: mpsc::Receiver<NotificationCommand>,
-    events: broadcast::Sender<NotificationEvent>,
+    routes: Arc<Mutex<NotificationRoutes>>,
 ) {
     let mut channels = HashSet::new();
     while let Some(command) = commands.recv().await {
@@ -465,6 +632,11 @@ async fn run_notification_hub(
             let _ = command.ready.send(Err(error.to_string()));
             continue;
         }
+        {
+            let mut routes = lock_routes(&routes);
+            routes.connected = true;
+            routes.listened.clone_from(&channels);
+        }
         let _ = command.ready.send(Ok(()));
 
         'connected: loop {
@@ -482,9 +654,13 @@ async fn run_notification_hub(
                         if let Err(error) = listener.listen(&channel).await {
                             let message = error.to_string();
                             let _ = command.ready.send(Err(message.clone()));
-                            let _ = events.send(NotificationEvent::Disconnected(message));
+                            let mut routes = lock_routes(&routes);
+                            routes.connected = false;
+                            routes.listened.clear();
+                            routes.dispatch_all(&NotificationEvent::Disconnected(message));
                             break 'connected;
                         }
+                        lock_routes(&routes).listened.insert(channel);
                     }
                     let _ = command.ready.send(Ok(()));
                 }
@@ -493,16 +669,20 @@ async fn run_notification_hub(
                 notification = listener.try_recv() => {
                     match notification {
                         Ok(Some(notification)) => {
-                            let _ = events.send(NotificationEvent::Ready(Notification {
+                            let event = Notification {
                                 channel: notification.channel().to_owned(),
                                 payload: notification.payload().to_owned(),
-                            }));
+                            };
+                            lock_routes(&routes).dispatch_notification(&event);
                         }
                         Ok(None) => {
-                            let _ = events.send(NotificationEvent::Reconnected);
+                            lock_routes(&routes).dispatch_all(&NotificationEvent::Reconnected);
                         }
                         Err(error) => {
-                            let _ = events.send(NotificationEvent::Disconnected(error.to_string()));
+                            let mut routes = lock_routes(&routes);
+                            routes.connected = false;
+                            routes.listened.clear();
+                            routes.dispatch_all(&NotificationEvent::Disconnected(error.to_string()));
                             break 'connected;
                         }
                     }
@@ -525,14 +705,19 @@ impl Store {
     }
 
     pub async fn connect_with_config(config: &StoreConfig) -> Result<Self, PostgresError> {
-        let pool = PgPoolOptions::new()
-            .max_connections(config.query_connections.get())
-            .connect(&config.database_url)
-            .await?;
-        let listener_pool = PgPoolOptions::new()
-            .max_connections(config.listener_connections.get())
-            .connect(&config.listener_url)
-            .await?;
+        if let Some(timeout) = config.acquire_timeout
+            && timeout.is_zero()
+        {
+            return Err(PostgresError::InvalidAcquireTimeout);
+        }
+        let mut pool_options = PgPoolOptions::new().max_connections(config.query_connections.get());
+        let mut listener_options = PgPoolOptions::new().max_connections(config.listener_connections.get());
+        if let Some(timeout) = config.acquire_timeout {
+            pool_options = pool_options.acquire_timeout(timeout);
+            listener_options = listener_options.acquire_timeout(timeout);
+        }
+        let pool = pool_options.connect(&config.database_url).await?;
+        let listener_pool = listener_options.connect(&config.listener_url).await?;
         Ok(Self::from_pools(pool, listener_pool))
     }
 
@@ -1701,12 +1886,99 @@ impl Store {
         row.map(TaskResult::try_from).transpose()
     }
 
+    pub async fn task_results(&self, task_ids: &[TaskId]) -> Result<Vec<Option<TaskResult>>, PostgresError> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::with_capacity(task_ids.len());
+        for chunk in task_ids.chunks(RESULT_QUERY_BATCH_SIZE) {
+            let uuids: Vec<Uuid> = chunk.iter().map(|task_id| task_id.as_uuid()).collect();
+            let rows: Vec<OptionalTaskResultRow> = sqlx::query_as(
+                r"
+                SELECT
+                    result.state,
+                    result.result,
+                    result.error,
+                    result.completed_at
+                FROM unnest($1::uuid[]) WITH ORDINALITY AS requested(task_id, ordinality)
+                LEFT JOIN LATERAL pgtask.task_result(requested.task_id) AS result ON true
+                ORDER BY requested.ordinality
+                ",
+            )
+            .bind(&uuids)
+            .fetch_all(&self.pool)
+            .await?;
+            for row in rows {
+                results.push(row.into_task_result()?);
+            }
+        }
+        Ok(results)
+    }
+
+    async fn task_results_with_channels(
+        &self,
+        task_ids: &[TaskId],
+    ) -> Result<Vec<(String, Option<TaskResult>)>, PostgresError> {
+        let mut results = Vec::with_capacity(task_ids.len());
+        for chunk in task_ids.chunks(RESULT_QUERY_BATCH_SIZE) {
+            let uuids: Vec<Uuid> = chunk.iter().map(|task_id| task_id.as_uuid()).collect();
+            let rows: Vec<ChannelTaskResultRow> = sqlx::query_as(
+                r"
+                SELECT
+                    pgtask.result_channel(requested.task_id) AS channel,
+                    result.state,
+                    result.result,
+                    result.error,
+                    result.completed_at
+                FROM unnest($1::uuid[]) WITH ORDINALITY AS requested(task_id, ordinality)
+                LEFT JOIN LATERAL pgtask.task_result(requested.task_id) AS result ON true
+                ORDER BY requested.ordinality
+                ",
+            )
+            .bind(&uuids)
+            .fetch_all(&self.pool)
+            .await?;
+            for row in rows {
+                let channel = row.channel;
+                let result = row.result.into_task_result()?;
+                results.push((channel, result));
+            }
+        }
+        Ok(results)
+    }
+
     pub async fn wait_for_task_result(
         &self,
         task_id: TaskId,
         timeout: Option<Duration>,
     ) -> Result<TaskResultWait, PostgresError> {
-        let mut listener = self.result_listener(task_id).await?;
+        let row: ChannelTaskResultRow = sqlx::query_as(
+            r"
+            SELECT
+                pgtask.result_channel($1) AS channel,
+                result.state,
+                result.result,
+                result.error,
+                result.completed_at
+            FROM (SELECT 1) AS single
+            LEFT JOIN pgtask.task_result($1) AS result ON true
+            ",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_one(&self.pool)
+        .await?;
+        let channel = row.channel;
+        let Some(initial) = row.result.into_task_result()? else {
+            return Ok(TaskResultWait::NotFound);
+        };
+        if initial.state.is_terminal() {
+            return Ok(TaskResultWait::Ready(initial));
+        }
+
+        let mut listener = self
+            .notifications
+            .subscribe(HashMap::from([(channel, Some(task_id.to_string()))]))
+            .await?;
         let Some(result) = self.task_result(task_id).await? else {
             return Ok(TaskResultWait::NotFound);
         };
@@ -1717,8 +1989,6 @@ impl Store {
         let wait = async {
             loop {
                 match listener.recv().await {
-                    Ok(notification) if notification.payload() != task_id.to_string() => continue,
-                    // A missed completion notification is caught by reading the task again.
                     Ok(_) | Err(PostgresError::NotificationReconnected) => {}
                     Err(error) => return Err(error),
                 }
@@ -1737,6 +2007,108 @@ impl Store {
             },
             None => wait.await.map(TaskResultWait::Ready),
         }
+    }
+
+    pub async fn wait_for_task_results(
+        &self,
+        task_ids: &[TaskId],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<TaskResultWait>, PostgresError> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut unique_ids = Vec::with_capacity(task_ids.len());
+        let mut positions: HashMap<TaskId, Vec<usize>> = HashMap::with_capacity(task_ids.len());
+        for (index, &task_id) in task_ids.iter().enumerate() {
+            positions
+                .entry(task_id)
+                .or_insert_with(|| {
+                    unique_ids.push(task_id);
+                    Vec::new()
+                })
+                .push(index);
+        }
+
+        let mut outcomes = vec![TaskResultWait::TimedOut; task_ids.len()];
+        let initial = self.task_results_with_channels(&unique_ids).await?;
+        let mut pending = HashSet::new();
+        let mut channels = HashMap::new();
+        for (task_id, (channel, result)) in unique_ids.into_iter().zip(initial) {
+            match result {
+                None => record_wait_outcome(&mut outcomes, &positions[&task_id], &TaskResultWait::NotFound),
+                Some(result) if result.state.is_terminal() => {
+                    record_wait_outcome(&mut outcomes, &positions[&task_id], &TaskResultWait::Ready(result));
+                }
+                Some(_) => {
+                    pending.insert(task_id);
+                    channels.insert(channel, None);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(outcomes);
+        }
+
+        let mut listener = self.notifications.subscribe(channels).await?;
+        let initial_pending: Vec<TaskId> = pending.iter().copied().collect();
+        self.apply_batch_results(&initial_pending, &mut pending, &mut outcomes, &positions)
+            .await?;
+        if pending.is_empty() {
+            return Ok(outcomes);
+        }
+
+        let wait = async {
+            while !pending.is_empty() {
+                let ids_to_check = match listener.recv_batch(RESULT_QUERY_BATCH_SIZE).await {
+                    Ok(notifications) => {
+                        let mut ready_ids = Vec::new();
+                        for notification in &notifications {
+                            collect_pending_notification(notification, &pending, &mut ready_ids);
+                        }
+                        ready_ids.sort_unstable();
+                        ready_ids.dedup();
+                        ready_ids
+                    }
+                    Err(PostgresError::NotificationReconnected) => pending.iter().copied().collect(),
+                    Err(error) => return Err(error),
+                };
+                if !ids_to_check.is_empty() {
+                    self.apply_batch_results(&ids_to_check, &mut pending, &mut outcomes, &positions)
+                        .await?;
+                }
+            }
+            Ok(())
+        };
+
+        match timeout {
+            Some(timeout) => {
+                if let Ok(result) = tokio::time::timeout(timeout, wait).await {
+                    result?;
+                }
+            }
+            None => wait.await?,
+        }
+        Ok(outcomes)
+    }
+
+    async fn apply_batch_results(
+        &self,
+        ids: &[TaskId],
+        pending: &mut HashSet<TaskId>,
+        outcomes: &mut [TaskResultWait],
+        positions: &HashMap<TaskId, Vec<usize>>,
+    ) -> Result<(), PostgresError> {
+        let results = self.task_results(ids).await?;
+        for (&task_id, result) in ids.iter().zip(results) {
+            let result = result
+                .ok_or_else(|| PostgresError::InvalidTask("task disappeared while waiting for result".to_owned()))?;
+            if result.state.is_terminal() {
+                pending.remove(&task_id);
+                record_wait_outcome(outcomes, &positions[&task_id], &TaskResultWait::Ready(result));
+            }
+        }
+        Ok(())
     }
 
     pub async fn recover_wait_timeouts(&self, limit: u16) -> Result<u64, PostgresError> {
@@ -2189,6 +2561,50 @@ struct TaskResultRow {
     result: Option<Value>,
     error: Option<Value>,
     completed_at: Option<OffsetDateTime>,
+}
+
+#[derive(FromRow)]
+struct OptionalTaskResultRow {
+    state: Option<String>,
+    result: Option<Value>,
+    error: Option<Value>,
+    completed_at: Option<OffsetDateTime>,
+}
+
+impl OptionalTaskResultRow {
+    fn into_task_result(self) -> Result<Option<TaskResult>, PostgresError> {
+        self.state
+            .map(|state| {
+                TaskResult::try_from(TaskResultRow {
+                    state,
+                    result: self.result,
+                    error: self.error,
+                    completed_at: self.completed_at,
+                })
+            })
+            .transpose()
+    }
+}
+
+#[derive(FromRow)]
+struct ChannelTaskResultRow {
+    channel: String,
+    #[sqlx(flatten)]
+    result: OptionalTaskResultRow,
+}
+
+fn record_wait_outcome(outcomes: &mut [TaskResultWait], positions: &[usize], outcome: &TaskResultWait) {
+    for &position in positions {
+        outcomes[position] = outcome.clone();
+    }
+}
+
+fn collect_pending_notification(notification: &Notification, pending: &HashSet<TaskId>, ready_ids: &mut Vec<TaskId>) {
+    if let Ok(task_id) = notification.payload().parse::<TaskId>()
+        && pending.contains(&task_id)
+    {
+        ready_ids.push(task_id);
+    }
 }
 
 impl TryFrom<CheckpointRow> for Checkpoint {

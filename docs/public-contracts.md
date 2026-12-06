@@ -65,6 +65,7 @@ The supported imports are `BatchTransactionConnection`, `Checkpoint`, `Client`, 
 `TaskDefinition`, `TaskHandle`, `TaskHandler`, `TaskRegistry`, `TaskResult`, `TaskState`, `TaskUpdate`,
 `TransactionConnection`, `Worker`, and `get_current_task`. `pgtask._native` is
 private. `Client.enqueue_many()` and `Client.enqueue_many_on()` preserve request order and commit a batch atomically.
+`Client.task_results()` and `Client.wait_results()` inspect or wait on batches of tasks in order.
 
 Task registration is explicit. A registry owns one queue. A definition owns the stable task name, handler version, payload type, result type, and retry policy. There is no global discovery or ARQ compatibility API.
 
