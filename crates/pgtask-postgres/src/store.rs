@@ -18,7 +18,7 @@ use sqlx::{
 };
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
 use tracing::{Instrument, info_span, warn};
 use uuid::Uuid;
 
@@ -169,6 +169,28 @@ pub struct Store {
     pool: PgPool,
     notifications: Arc<NotificationHub>,
     checkpoint_notifications: mpsc::Sender<Uuid>,
+    nonblocking_renewal: Arc<OnceCell<bool>>,
+}
+
+/// Results for a batch of distinct task IDs. A lease in neither set has been lost.
+#[derive(Debug, Default)]
+pub struct LeaseRenewals {
+    pub renewed: HashSet<TaskId>,
+    /// The task row was locked. Ownership is uncertain and its deadline did not advance.
+    pub busy: HashSet<TaskId>,
+}
+
+fn lease_parameters(leases: &[LeaseRenewal]) -> (Vec<Uuid>, Vec<i32>, Vec<Uuid>) {
+    leases
+        .iter()
+        .map(|lease| {
+            (
+                lease.task_id.as_uuid(),
+                i32::from(lease.attempt),
+                lease.lease_token.as_uuid(),
+            )
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -547,6 +569,7 @@ impl Store {
             pool,
             notifications: NotificationHub::start(listener_pool),
             checkpoint_notifications,
+            nonblocking_renewal: Arc::new(OnceCell::new()),
         }
     }
 
@@ -1818,9 +1841,7 @@ impl Store {
         }
         let lease_milliseconds =
             i64::try_from(lease_duration.as_millis()).map_err(|_| PostgresError::InvalidLeaseDuration)?;
-        let task_ids: Vec<_> = leases.iter().map(|lease| lease.task_id.as_uuid()).collect();
-        let attempts: Vec<_> = leases.iter().map(|lease| i32::from(lease.attempt)).collect();
-        let lease_tokens: Vec<_> = leases.iter().map(|lease| lease.lease_token.as_uuid()).collect();
+        let (task_ids, attempts, lease_tokens) = lease_parameters(leases);
         let renewed: Vec<Uuid> = sqlx::query_scalar("SELECT * FROM pgtask.renew_leases($1, $2, $3, $4)")
             .bind(&task_ids)
             .bind(&attempts)
@@ -1831,6 +1852,57 @@ impl Store {
         Ok(renewed.into_iter().map(TaskId::from_uuid).collect())
     }
 
+    /// Renew independent leases without waiting for locked task rows. On databases predating
+    /// migration 0022, fall back to the blocking protocol for the lifetime of this store.
+    pub async fn renew_leases_nonblocking(
+        &self,
+        leases: &[LeaseRenewal],
+        lease_duration: Duration,
+    ) -> Result<LeaseRenewals, PostgresError> {
+        if lease_duration.is_zero() {
+            return Err(PostgresError::InvalidLeaseDuration);
+        }
+        if leases.is_empty() {
+            return Ok(LeaseRenewals::default());
+        }
+        let supported = self
+            .nonblocking_renewal
+            .get_or_try_init(|| {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT to_regprocedure('pgtask.renew_leases_nonblocking(uuid[],integer[],uuid[],bigint)') IS NOT NULL",
+                )
+                .fetch_one(&self.pool)
+            })
+            .await?;
+        if !supported {
+            return Ok(LeaseRenewals {
+                renewed: self.renew_leases(leases, lease_duration).await?.into_iter().collect(),
+                busy: HashSet::new(),
+            });
+        }
+
+        let lease_milliseconds =
+            i64::try_from(lease_duration.as_millis()).map_err(|_| PostgresError::InvalidLeaseDuration)?;
+        let (task_ids, attempts, lease_tokens) = lease_parameters(leases);
+        let rows: Vec<(Uuid, bool)> =
+            sqlx::query_as("SELECT task_id, renewed FROM pgtask.renew_leases_nonblocking($1, $2, $3, $4)")
+                .bind(&task_ids)
+                .bind(&attempts)
+                .bind(&lease_tokens)
+                .bind(lease_milliseconds)
+                .fetch_all(&self.pool)
+                .await?;
+        let mut result = LeaseRenewals::default();
+        for (id, renewed) in rows {
+            if renewed {
+                result.renewed.insert(TaskId::from_uuid(id));
+            } else {
+                result.busy.insert(TaskId::from_uuid(id));
+            }
+        }
+        Ok(result)
+    }
+
     /// Hands leased tasks back without charging an attempt, for a worker that stops before their
     /// handlers finish. Each task becomes pending and claimable at once, and its attempt is
     /// recorded as `released`. Returns the tasks this lease still owned.
@@ -1838,9 +1910,7 @@ impl Store {
         if leases.is_empty() {
             return Ok(Vec::new());
         }
-        let task_ids: Vec<_> = leases.iter().map(|lease| lease.task_id.as_uuid()).collect();
-        let attempts: Vec<_> = leases.iter().map(|lease| i32::from(lease.attempt)).collect();
-        let lease_tokens: Vec<_> = leases.iter().map(|lease| lease.lease_token.as_uuid()).collect();
+        let (task_ids, attempts, lease_tokens) = lease_parameters(leases);
         let released: Vec<Uuid> = sqlx::query_scalar("SELECT * FROM pgtask.release_tasks($1, $2, $3)")
             .bind(&task_ids)
             .bind(&attempts)

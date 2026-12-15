@@ -855,6 +855,84 @@ async fn stale_success_and_panic_results_do_not_overwrite_cancellation() {
 }
 
 #[tokio::test]
+async fn slow_cancellation_does_not_expire_an_unrelated_lease() {
+    let Some(database_url) = database_url() else { return };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let queue = QueueName::new(format!("renewal-contention-{}", Uuid::new_v4())).unwrap();
+    let name = TaskName::new("slow-cancel").unwrap();
+    let mut request = EnqueueRequest::new(name.clone(), json!({}));
+    request.queue_name = queue.clone();
+    request.max_attempts = 1;
+    let mut tasks = store.enqueue_many(&[request.clone(), request]).await.unwrap();
+    // Block the first row in the old renewal query's lock order. Otherwise the renewal
+    // itself can lock the second row and hide it from expired-lease recovery.
+    tasks.sort_by_key(|task| task.task_id);
+    let blocked = tasks[0].task_id;
+    let other = tasks[1].task_id;
+    let started = Arc::new(Semaphore::new(0));
+    let dropped = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let mut registry = HandlerRegistry::new();
+    registry.register(name, HandlerVersion::default(), RetryPolicy::Never, {
+        let started = Arc::clone(&started);
+        let dropped = Arc::clone(&dropped);
+        let finish = Arc::clone(&finish);
+        move |task| {
+            let started = Arc::clone(&started);
+            let dropped = Arc::clone(&dropped);
+            let finish = Arc::clone(&finish);
+            async move {
+                started.add_permits(1);
+                if task.id == blocked {
+                    let _dropped = DropNotification(dropped);
+                    std::future::pending::<()>().await;
+                }
+                finish.notified().await;
+                Ok(json!(true))
+            }
+        }
+    });
+    let mut config = WorkerConfig::new(queue);
+    let duration = Duration::from_secs(1);
+    config.lease_duration = duration;
+    let worker = Worker::new(store.clone(), registry, config).unwrap();
+    let shutdown = CancellationToken::new();
+    let running = tokio::spawn(worker.run(shutdown.clone()));
+    tokio::time::timeout(TEST_TIMEOUT, started.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    let mut cancellation = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT * FROM pgtask.cancel_task($1)")
+        .bind(blocked.as_uuid())
+        .fetch_one(&mut *cancellation)
+        .await
+        .unwrap();
+    let initial = store.get_task(other).await.unwrap().unwrap().lease_expires_at.unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let task = store.get_task(other).await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Running, "{:?}", task.error);
+            if task.lease_expires_at.unwrap() > initial + duration {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dropped.notified().await;
+    })
+    .await
+    .unwrap();
+    finish.notify_one();
+    wait_for_succeeded(&store, &[other]).await;
+    cancellation.commit().await.unwrap();
+    shutdown.cancel();
+    running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn lease_renewal_propagates_database_cancellation_to_the_handler() {
     let Some(database_url) = database_url() else {
         return;
@@ -1575,7 +1653,7 @@ async fn worker_recovers_from_revoked_database_protocols() {
 
     let revoke_background = format!(
         "REVOKE EXECUTE ON FUNCTION \
-         pgtask.renew_leases(uuid[], integer[], uuid[], bigint), \
+         pgtask.renew_leases_nonblocking(uuid[], integer[], uuid[], bigint), \
          pgtask.heartbeat_worker(uuid, bigint, boolean), \
          pgtask.sample_queue_demand(text, bigint), \
          pgtask.claim_due_schedules(integer), \

@@ -70,6 +70,21 @@ task's `concurrency_limit` and any queue limit configured via `pgtask.put_concur
 max_concurrent)`. Only `running` (leased) tasks count toward the limit; suspended, waiting, and terminal tasks release
 their slot and notify the queue's ready shard. Saturated keys are skipped so other tasks continue to be claimed.
 
+## Batch lease renewal
+
+Migration `0022` adds `pgtask.renew_leases_nonblocking`. It takes the same arrays of task IDs, attempts and lease tokens
+and the same duration in milliseconds as `pgtask.renew_leases`. Supply one lease per task ID. The same ownership checks apply to both functions.
+
+| Result for a task ID | Meaning |
+| --- | --- |
+| `renewed = true` | PostgreSQL extended the lease. |
+| `renewed = false` | The lease still matched the statement snapshot, but the task row was locked. Retry without advancing the local deadline. |
+| No row | The lease is lost. Stop the handler. |
+
+Workers check for the function on first use. On an older database they keep using the blocking
+`renew_leases` protocol until restart. Apply the migration before rolling out workers. Direct callers of
+`renew_leases` keep its existing behavior and return type.
+
 ## Lease-owned transitions
 
 `renew_leases`, `complete_task`, `complete_tasks`, `fail_task`, `fail_tasks`, `suspend_task`, `commit_checkpoint`,
