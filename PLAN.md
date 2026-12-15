@@ -11,8 +11,8 @@ The engine is implemented in Rust. PostgreSQL owns durable state and atomic tran
 1. PostgreSQL is the only required service.
 2. Immediate, delayed, retried, scheduled, and durable work use one task state machine.
 3. Every worker uses `LISTEN` and every readiness transition uses `NOTIFY`.
-4. Enqueueing can participate in an existing application transaction.
-5. Workers never hold a database transaction while user code runs.
+4. Enqueueing and individual step checkpoints can participate in an existing application transaction.
+5. Workers release their own database transactions before running user code.
 6. Every state transition is fenced against stale workers.
 7. Queue isolation is explicit and independently scalable.
 8. OpenTelemetry support is part of the engine.
@@ -109,6 +109,10 @@ the ranges do not overlap. Low-level transaction helpers require the caller to e
 
 Normal enqueueing uses the Rust-backed client. Transactional enqueueing accepts an existing Psycopg connection and invokes the public SQL enqueue function so it participates in the caller's transaction. Migration helpers translate at the application boundary and do not expose an ARQ-shaped public facade.
 
+Python handlers can opt into `step_on` for a short database operation on their own Psycopg connection. The SDK
+uses a savepoint and rolls back the operation if it loses the checkpoint race or the lease. The caller commits
+the application write and checkpoint together. Ordinary steps keep the Rust store's transaction boundaries.
+
 Task names are stable protocol identifiers. Long-lived workflows include an explicit handler version. A worker only claims task names and versions it registered.
 
 ## Queue semantics
@@ -147,7 +151,8 @@ Comparable designs include [Azure Functions dynamic concurrency](https://learn.m
 Every worker owns a session connection that listens to the deterministic `pgtask_ready_*` shards for its queues, plus `pgtask_schedule` and `pgtask_wait`. Result clients listen to the deterministic `pgtask_result_*` shard for the task. Enqueue and reschedule transactions notify the matching ready shard. Schedule mutations notify the schedule channel so replicas recalculate their database-derived deadline. Signal-wait registration notifies the wait channel so replicas recalculate the next database timeout. Terminal transitions notify the matching result shard and resume durable result waits. Notifications are the normal dispatch path.
 
 Task progress subscriptions also listen on the matching `pgtask_checkpoint_*` shard. After the Rust store commits a
-checkpoint for a task, it batches the task ID and sends a best-effort wakeup in a separate transaction. Checkpoints
+checkpoint for a task, it batches the task ID and sends a best-effort wakeup in a separate transaction.
+`step_on` queues its wakeup in the application transaction so PostgreSQL delivers it on commit. Checkpoints
 that PostgreSQL records itself, when a child finishes or a wait times out, rely on the subscriber's periodic refresh.
 Applications read current state after each wakeup.
 

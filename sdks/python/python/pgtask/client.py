@@ -6,13 +6,16 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 from opentelemetry.context import attach, detach
 from opentelemetry.propagate import extract, inject
 from typing_extensions import Literal, Protocol, TypeAlias, TypedDict  # noqa: UP035
 
 from pgtask import _native
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
 
 JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
 TaskState: TypeAlias = Literal["pending", "running", "waiting", "succeeded", "failed", "cancelled"]
@@ -248,6 +251,56 @@ class Task:
 
     async def step(self, name: str, operation: Callable[[], Awaitable[StepT]], occurrence: int = 0) -> StepT:
         return cast(StepT, await self._context.step(name, occurrence, operation))
+
+    async def step_on(
+        self,
+        connection: AsyncConnection[Any],
+        name: str,
+        operation: Callable[[], Awaitable[StepT]],
+        occurrence: int = 0,
+    ) -> StepT:
+        """Checkpoint a short database operation in the caller's open Psycopg transaction.
+
+        Write through the same connection inside operation. Commit promptly after this call,
+        before returning from the handler or making another durable call.
+        """
+        from psycopg import DataError, IntegrityError, Rollback
+        from psycopg.pq import TransactionStatus
+        from psycopg.rows import tuple_row
+        from psycopg.types.json import Jsonb
+
+        if connection.info.transaction_status != TransactionStatus.INTRANS:
+            raise ValueError("step_on requires an open transaction")
+        lease = self._context.step_lease(name, occurrence)
+        async with connection.transaction() as step, connection.cursor(row_factory=tuple_row) as cursor:
+            await cursor.execute(
+                "SELECT value FROM pgtask.get_checkpoint(%s, %s, %s, %s)",
+                (self.id, self.handler_version, name, occurrence),
+            )
+            saved = await cursor.fetchone()
+            if saved is not None:
+                return cast(StepT, saved[0])
+
+            try:
+                result = await operation()
+            except (Rollback, _native.TaskSuspended) as error:
+                # Neither context manager should interpret an operation's exception as control flow.
+                raise RuntimeError(f"{type(error).__name__}: {error}") from error
+            try:
+                await cursor.execute(
+                    "SELECT created, value FROM pgtask.try_commit_checkpoint(%s, %s, %s, %s, %s, %s)",
+                    (self.id, self.attempt, lease, name, occurrence, Jsonb(result)),
+                )
+            except (DataError, IntegrityError, TypeError, ValueError) as error:
+                raise _native.NonRetryableError(str(error)) from error
+            row = await cursor.fetchone()
+            if row is None:
+                raise RuntimeError("task lease is no longer active")
+            created, value = row
+            if not created:
+                # Another writer won after the read. Discard our writes even if both results are equal.
+                raise Rollback(step)
+        return cast(StepT, value)
 
     async def sleep_for(self, name: str, seconds: float, occurrence: int = 0) -> None:
         await self._context.sleep_for(name, occurrence, seconds)

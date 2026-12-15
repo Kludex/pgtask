@@ -298,6 +298,47 @@ Each resume is a new claim, so `task.attempt` counts suspensions as well as retr
 
 Keep names and occurrences stable. Code outside a completed `step` can run again. Use `handler_version` when a deployment changes the order or meaning of durable operations.
 
+## Checkpoint a database write
+
+Use `task.step_on` when retrying a database write would apply it twice. Here the counter increment and its
+checkpoint commit together. A retry after commit returns the saved count without incrementing it again.
+
+```python
+import os
+
+from psycopg import AsyncConnection
+
+from pgtask import Task
+
+
+async def count_download(task: Task, report_id: str) -> int:
+    async with await AsyncConnection.connect(os.environ["PGTASK_DATABASE_URL"]) as connection:
+        async def increment() -> int:
+            cursor = await connection.execute(
+                "UPDATE reports SET downloads = downloads + 1 WHERE id = %s RETURNING downloads",
+                (report_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise LookupError(report_id)
+            return row[0]
+
+        async with connection.transaction():
+            return await task.step_on(connection, "count-download", increment)
+```
+
+Apply migration `0020` first. Use an open Psycopg transaction on the worker's database with the worker grants
+and permission to write the application data. Put all the writes to protect inside the callback on that connection.
+Only the JSON result goes into the checkpoint, with the same 1 MiB limit and `occurrence` rules as `step`.
+
+`step_on` uses a savepoint. If the operation fails, the lease is lost, or another call wins the same checkpoint,
+it rolls back the callback's writes. In the last case it returns the winner's value. The caller owns the outer
+transaction. Rolling that back also discards a newly written checkpoint, so the operation can run again.
+
+Commit promptly. The checkpoint write locks the task row until the transaction ends, which can delay lease
+renewal and cancellation. Keep other durable calls and network requests outside the transaction. PostgreSQL
+cannot roll back external effects such as an HTTP request.
+
 ## Reach the task from anywhere below the handler
 
 Your handler receives the `Task` as an argument, which is all you need when you control every frame. When a

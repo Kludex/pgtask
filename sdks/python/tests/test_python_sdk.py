@@ -692,6 +692,154 @@ async def test_non_retryable_errors_fail_the_task_without_retrying() -> None:
     assert errors["non-retryable.ordinary-group"]["retryable"] is True
 
 
+@pytest.mark.anyio
+async def test_step_on_commits_and_replays_only_the_callers_committed_writes() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-step-on-{os.urandom(8).hex()}")
+    calls: list[int] = []
+    finish = asyncio.Event()
+
+    @registry.task("step.transaction", handler_version=2, retry_delay=0.001)
+    async def save(task: Task, payload: None) -> int:
+        async def increment() -> int:
+            calls.append(task.attempt)
+            await connection.execute("UPDATE counter SET n = n + 1")
+            return task.attempt
+
+        async with connection.transaction(force_rollback=task.attempt == 1):
+            value = await task.step_on(connection, "increment", increment, occurrence=7)
+        if task.attempt < 3:
+            raise RuntimeError("retry after rollback, then after commit")
+        await finish.wait()
+        assert await task.step("increment", increment, occurrence=7) == value
+        return value
+
+    async with await AsyncConnection.connect(database_url, autocommit=True) as connection:
+        await connection.execute("CREATE TEMP TABLE counter AS SELECT 0 AS n")
+        handle = await client.enqueue(save.request(None, max_attempts=3))
+        updates = handle.watch()
+        assert (await anext(updates)).checkpoints == []
+        worker = Worker(database_url, registry)
+        running = asyncio.create_task(worker.run())
+        try:
+            # A checkpoint wakeup follows the commit, before the handler finishes.
+            update = await asyncio.wait_for(anext(updates), timeout=5)
+            assert [(c.step_name, c.occurrence, c.value) for c in update.checkpoints] == [("increment", 7, 2)]
+            finish.set()
+            result = await handle.result(timeout=5)
+            assert result is not None and result.result == 2
+            assert calls == [1, 2]
+            assert await (await connection.execute("SELECT n FROM counter")).fetchone() == (1,)
+        finally:
+            finish.set()
+            worker.shutdown()
+            await running
+
+
+@pytest.mark.anyio
+async def test_step_on_rolls_back_to_the_savepoint_on_failure_or_a_lost_race() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-step-race-{os.urandom(8).hex()}")
+
+    @registry.task("step.race", retry_delay=None)
+    async def race(task: Task, payload: None) -> JSONValue:
+        async with await AsyncConnection.connect(database_url, autocommit=True) as connection:
+
+            async def fail() -> JSONValue:
+                await connection.execute("INSERT INTO writes VALUES ('failed')")
+                raise LookupError("operation failed")
+
+            async def suspend() -> None:
+                raise pgtask.TaskSuspended("not a durable call")
+
+            async def oversized() -> str:
+                await connection.execute("INSERT INTO writes VALUES ('oversized')")
+                return "x" * 1_048_576
+
+            async def lose_race() -> JSONValue:
+                await connection.execute("INSERT INTO writes VALUES ('lost')")
+                # A second connection commits between the first connection's read and write.
+                async with await AsyncConnection.connect(database_url) as other:
+
+                    async def win() -> None:
+                        return None
+
+                    async with other.transaction():
+                        await task.step_on(other, "race", win)
+                return None
+
+            with pytest.raises(ValueError, match="open transaction"):
+                await task.step_on(connection, "outside", fail)
+            async with connection.transaction():
+                await connection.execute("CREATE TEMP TABLE writes (label text)")
+                await connection.execute("INSERT INTO writes VALUES ('kept')")
+                with pytest.raises(ValueError, match="step name"):
+                    await task.step_on(connection, "bad name", fail)
+                with pytest.raises(ValueError, match="occurrence"):
+                    await task.step_on(connection, "bad", fail, occurrence=-1)
+                with pytest.raises(LookupError, match="operation failed"):
+                    await task.step_on(connection, "fail", fail)
+                with pytest.raises(RuntimeError, match="TaskSuspended"):
+                    await task.step_on(connection, "suspend", suspend)
+                with pytest.raises(pgtask.NonRetryableError, match="1048576 byte limit"):
+                    await task.step_on(connection, "oversized", oversized)
+                assert await task.step_on(connection, "race", lose_race) is None
+                assert await task.step_on(connection, "race", fail) is None
+            rows = await (await connection.execute("SELECT label FROM writes")).fetchall()
+            return [row[0] for row in rows]
+
+    handle = await client.enqueue(race.request(None))
+    worker = Worker(database_url, registry)
+    running = asyncio.create_task(worker.run())
+    try:
+        result = await handle.result(timeout=5)
+        assert result is not None and result.result == ["kept"]
+        update = await anext(handle.watch())
+        assert [(c.step_name, c.value) for c in update.checkpoints] == [("race", None)]
+    finally:
+        worker.shutdown()
+        await running
+
+
+@pytest.mark.anyio
+async def test_step_on_lost_lease_discards_the_application_write() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-step-lease-{os.urandom(8).hex()}")
+    checked = asyncio.Event()
+
+    @registry.task("step.lease", retry_delay=None)
+    async def cancel(task: Task, payload: None) -> None:
+        async with await AsyncConnection.connect(database_url) as connection:
+
+            async def write() -> None:
+                await connection.execute("INSERT INTO writes VALUES (1)")
+                assert await client.cancel(task.id)
+
+            async with connection.transaction():
+                await connection.execute("CREATE TEMP TABLE writes (n integer)")
+                with pytest.raises(RuntimeError, match="lease is no longer active"):
+                    await task.step_on(connection, "write", write)
+                assert await (await connection.execute("SELECT * FROM writes")).fetchall() == []
+            checked.set()
+
+    handle = await client.enqueue(cancel.request(None))
+    worker = Worker(database_url, registry)
+    running = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        update = await anext(handle.watch())
+        assert update.state == "cancelled" and update.checkpoints == []
+    finally:
+        worker.shutdown()
+        await running
+
+
 class LookupFailed(Exception):
     def __init__(self, message: str, *, status: int) -> None:
         super().__init__(message)

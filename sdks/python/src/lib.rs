@@ -136,6 +136,7 @@ struct PythonFutureGuard {
 #[pyclass(name = "TaskContext")]
 struct PythonTaskContext {
     inner: TaskContext,
+    lease_token: pgtask::core::LeaseToken,
 }
 
 impl Drop for PythonFutureGuard {
@@ -338,6 +339,18 @@ impl PythonClient {
 
 #[pymethods]
 impl PythonTaskContext {
+    // Keep the lease out of the public Python Task and use the same name validation as step.
+    fn step_lease(&self, name: String, occurrence: i32) -> PyResult<String> {
+        StepName::new(name).map_err(value_error)?;
+        if occurrence < 0 {
+            return Err(PyValueError::new_err("step occurrence must be non-negative"));
+        }
+        if self.inner.cancellation_token().is_cancelled() {
+            return Err(PyRuntimeError::new_err("task lease is no longer active"));
+        }
+        Ok(self.lease_token.to_string())
+    }
+
     fn step<'py>(
         &self,
         py: Python<'py>,
@@ -647,9 +660,18 @@ async fn run_python_handler(
     task.headers = pgtask::otel::inject_span_context(&task.headers, &tracing::Span::current());
     let (future, _guard) = Python::attach(|py| {
         let handler_locals = locals.clone().with_context(locals.context(py).call_method0("copy")?);
+        let lease_token = task
+            .lease_token
+            .ok_or_else(|| PyRuntimeError::new_err("task has no lease"))?;
         let value = serde_json::to_value(task).map_err(runtime_error)?;
         let argument = pythonize(py, &value).map_err(value_error)?;
-        let durable_context = Py::new(py, PythonTaskContext { inner: context })?;
+        let durable_context = Py::new(
+            py,
+            PythonTaskContext {
+                inner: context,
+                lease_token,
+            },
+        )?;
         let coroutine = handler_locals
             .context(py)
             .call_method1("run", (function.bind(py), argument, durable_context))?;
