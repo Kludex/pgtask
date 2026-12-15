@@ -95,8 +95,13 @@ call `try_commit_checkpoint`. The result tells the caller what to do even when t
 | `created = false` | Roll back to the savepoint and return the winning `value`. |
 | No row | Roll back the operation. The attempt no longer owns the lease. |
 
-The function locks the task row through commit to serialize with lease recovery and cancellation. End the
-transaction promptly. A successful insert queues a notification on the checkpoint shard in that transaction.
+The conflict result assumes `READ COMMITTED` isolation. At `REPEATABLE READ` or `SERIALIZABLE`, a concurrent
+winner can cause SQLSTATE `40001`. Retry the whole transaction with a fresh snapshot.
+
+Apply migrations through `0021` so the function locks the running attempt through commit. This lets the worker
+renew leases while the transaction is open. End the transaction promptly because cancellation, lease recovery
+and other transitions that end the attempt can wait on that lock. A successful insert queues a notification on
+the checkpoint shard in that transaction.
 
 ## Checkpoint notifications
 

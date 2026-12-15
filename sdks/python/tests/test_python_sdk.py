@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import traceback
 from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from functools import partial
 from typing import Any, cast
 
@@ -33,7 +35,9 @@ from pgtask import (
     TransactionConnection,
     Worker,
 )
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, IsolationLevel
+from psycopg.errors import SerializationFailure
+from psycopg.types.json import set_json_dumps, set_json_loads
 
 
 @pytest.fixture
@@ -739,11 +743,54 @@ async def test_step_on_commits_and_replays_only_the_callers_committed_writes() -
 
 
 @pytest.mark.anyio
+async def test_step_on_uses_the_same_json_as_step_even_with_custom_adapters() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-step-json-{os.urandom(8).hex()}")
+    numbers = [1e20, 1.5]
+
+    @registry.task("step.json", retry_delay=None)
+    async def save(task: Task, payload: None) -> list[float]:
+        async def write() -> list[float]:
+            return numbers
+
+        async with await AsyncConnection.connect(database_url) as connection:
+            set_json_loads(partial(json.loads, parse_float=Decimal), connection)
+            set_json_dumps(lambda _: "null", connection)
+            async with connection.transaction():
+                value = await task.step_on(connection, "numbers", write)
+            async with connection.transaction():
+                replay = await task.step_on(connection, "numbers", write)
+            assert value == replay == await task.step("numbers", write)
+            assert all(isinstance(n, float) for n in [*value, *replay])
+            return value
+
+    handle = await client.enqueue(save.request(None))
+    worker = Worker(database_url, registry)
+    running = asyncio.create_task(worker.run())
+    try:
+        result = await handle.result(timeout=5)
+        assert result is not None and result.result == numbers
+        assert [c.value for c in (await anext(handle.watch())).checkpoints] == [numbers]
+    finally:
+        worker.shutdown()
+        await running
+
+
+@pytest.mark.anyio
 async def test_step_on_rolls_back_to_the_savepoint_on_failure_or_a_lost_race() -> None:
     database_url = os.environ["PGTASK_DATABASE_URL"]
     client = await Client.connect(database_url)
     await client.migrate()
     registry = TaskRegistry(f"python-step-race-{os.urandom(8).hex()}")
+
+    class EmptyResult(LookupError):
+        def __bool__(self) -> bool:
+            return False
+
+    failure = EmptyResult("operation failed")
+    assert not failure
 
     @registry.task("step.race", retry_delay=None)
     async def race(task: Task, payload: None) -> JSONValue:
@@ -751,7 +798,11 @@ async def test_step_on_rolls_back_to_the_savepoint_on_failure_or_a_lost_race() -
 
             async def fail() -> JSONValue:
                 await connection.execute("INSERT INTO writes VALUES ('failed')")
-                raise LookupError("operation failed")
+                raise failure
+
+            async def invalid() -> int:
+                await connection.execute("INSERT INTO writes VALUES ('invalid')")
+                return 2**64
 
             async def suspend() -> None:
                 raise pgtask.TaskSuspended("not a durable call")
@@ -781,8 +832,11 @@ async def test_step_on_rolls_back_to_the_savepoint_on_failure_or_a_lost_race() -
                     await task.step_on(connection, "bad name", fail)
                 with pytest.raises(ValueError, match="occurrence"):
                     await task.step_on(connection, "bad", fail, occurrence=-1)
-                with pytest.raises(LookupError, match="operation failed"):
+                with pytest.raises(LookupError, match="operation failed") as raised:
                     await task.step_on(connection, "fail", fail)
+                assert raised.value is failure
+                with pytest.raises(pgtask.NonRetryableError, match="step returned invalid JSON"):
+                    await task.step_on(connection, "invalid", invalid)
                 with pytest.raises(RuntimeError, match="TaskSuspended"):
                     await task.step_on(connection, "suspend", suspend)
                 with pytest.raises(pgtask.NonRetryableError, match="1048576 byte limit"):
@@ -800,6 +854,47 @@ async def test_step_on_rolls_back_to_the_savepoint_on_failure_or_a_lost_race() -
         assert result is not None and result.result == ["kept"]
         update = await anext(handle.watch())
         assert [(c.step_name, c.value) for c in update.checkpoints] == [("race", None)]
+    finally:
+        worker.shutdown()
+        await running
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("isolation", [IsolationLevel.REPEATABLE_READ, IsolationLevel.SERIALIZABLE])
+async def test_step_on_replays_after_retrying_a_serialization_failure(isolation: IsolationLevel) -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-step-isolation-{os.urandom(8).hex()}")
+
+    @registry.task("step.isolation", retry_delay=None)
+    async def race(task: Task, payload: None) -> str:
+        async with await AsyncConnection.connect(database_url, autocommit=True) as connection:
+            await connection.set_isolation_level(isolation)
+            await connection.execute("CREATE TEMP TABLE writes (n integer)")
+
+            async def win() -> str:
+                return "winner"
+
+            async def lose() -> str:
+                await connection.execute("INSERT INTO writes VALUES (1)")
+                async with await AsyncConnection.connect(database_url) as other, other.transaction():
+                    await task.step_on(other, "race", win)
+                return "loser"
+
+            with pytest.raises(SerializationFailure):
+                async with connection.transaction():
+                    await task.step_on(connection, "race", lose)
+            async with connection.transaction():
+                assert await (await connection.execute("SELECT * FROM writes")).fetchall() == []
+                return await task.step_on(connection, "race", lose)
+
+    handle = await client.enqueue(race.request(None))
+    worker = Worker(database_url, registry)
+    running = asyncio.create_task(worker.run())
+    try:
+        result = await handle.result(timeout=5)
+        assert result is not None and result.result == "winner"
     finally:
         worker.shutdown()
         await running

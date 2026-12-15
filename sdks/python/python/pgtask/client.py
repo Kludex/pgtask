@@ -267,39 +267,47 @@ class Task:
         from psycopg import DataError, IntegrityError, Rollback
         from psycopg.pq import TransactionStatus
         from psycopg.rows import tuple_row
-        from psycopg.types.json import Jsonb
 
         if connection.info.transaction_status != TransactionStatus.INTRANS:
             raise ValueError("step_on requires an open transaction")
         lease = self._context.step_lease(name, occurrence)
+        operation_error: BaseException | None = None
         async with connection.transaction() as step, connection.cursor(row_factory=tuple_row) as cursor:
             await cursor.execute(
-                "SELECT value FROM pgtask.get_checkpoint(%s, %s, %s, %s)",
+                "SELECT value::text FROM pgtask.get_checkpoint(%s, %s, %s, %s)",
                 (self.id, self.handler_version, name, occurrence),
             )
             saved = await cursor.fetchone()
             if saved is not None:
-                return cast(StepT, saved[0])
+                return cast(StepT, _native.decode_step_value(saved[0]))
 
             try:
                 result = await operation()
             except (Rollback, _native.TaskSuspended) as error:
                 # Neither context manager should interpret an operation's exception as control flow.
                 raise RuntimeError(f"{type(error).__name__}: {error}") from error
+            except BaseException as error:
+                # Psycopg tests the exception's truth value. Force rollback even for a falsey error.
+                operation_error = error
+                raise Rollback(step) from error
+            encoded = _native.encode_step_value(result)
             try:
                 await cursor.execute(
-                    "SELECT created, value FROM pgtask.try_commit_checkpoint(%s, %s, %s, %s, %s, %s)",
-                    (self.id, self.attempt, lease, name, occurrence, Jsonb(result)),
+                    "SELECT created, value::text FROM pgtask.try_commit_checkpoint(%s, %s, %s, %s, %s, %s::jsonb)",
+                    (self.id, self.attempt, lease, name, occurrence, encoded),
                 )
-            except (DataError, IntegrityError, TypeError, ValueError) as error:
+            except (DataError, IntegrityError) as error:
                 raise _native.NonRetryableError(str(error)) from error
             row = await cursor.fetchone()
             if row is None:
                 raise RuntimeError("task lease is no longer active")
-            created, value = row
+            created, stored = row
+            value = _native.decode_step_value(stored)
             if not created:
                 # Another writer won after the read. Discard our writes even if both results are equal.
                 raise Rollback(step)
+        if operation_error is not None:
+            raise operation_error
         return cast(StepT, value)
 
     async def sleep_for(self, name: str, seconds: float, occurrence: int = 0) -> None:

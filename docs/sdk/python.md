@@ -327,17 +327,22 @@ async def count_download(task: Task, report_id: str) -> int:
             return await task.step_on(connection, "count-download", increment)
 ```
 
-Apply migration `0020` first. Use an open Psycopg transaction on the worker's database with the worker grants
+Apply migrations through `0021` first. Use an open Psycopg transaction on the worker's database with the worker grants
 and permission to write the application data. Put all the writes to protect inside the callback on that connection.
-Only the JSON result goes into the checkpoint, with the same 1 MiB limit and `occurrence` rules as `step`.
+Only the JSON result goes into the checkpoint. It uses the same JSON conversion, 1 MiB limit and `occurrence`
+rules as `step`, regardless of the connection's custom JSON adapters.
 
-`step_on` uses a savepoint. If the operation fails, the lease is lost, or another call wins the same checkpoint,
-it rolls back the callback's writes. In the last case it returns the winner's value. The caller owns the outer
-transaction. Rolling that back also discards a newly written checkpoint, so the operation can run again.
+`step_on` uses a savepoint to roll back the callback's writes if the operation fails, the lease is lost, or
+another call wins the same checkpoint. The caller owns the outer transaction. Rolling that back also discards
+a newly written checkpoint, so the operation can run again.
 
-Commit promptly. The checkpoint write locks the task row until the transaction ends, which can delay lease
-renewal and cancellation. Keep other durable calls and network requests outside the transaction. PostgreSQL
-cannot roll back external effects such as an HTTP request.
+At PostgreSQL's default `READ COMMITTED` isolation level, a lost race returns the winner's value. At
+`REPEATABLE READ` or `SERIALIZABLE`, the winner may be outside your transaction's snapshot. If Psycopg raises
+`SerializationFailure`, retry the entire outer transaction so it can see the committed checkpoint.
+
+Commit promptly. The checkpoint locks the running attempt until the transaction ends. Lease renewal can continue,
+but cancellation and recovery may have to wait. Keep other durable calls and network requests outside the
+transaction. PostgreSQL cannot roll back external effects such as an HTTP request.
 
 ## Reach the task from anywhere below the handler
 

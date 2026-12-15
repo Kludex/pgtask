@@ -749,8 +749,24 @@ async fn run_python_operation(
             failure
         })
     })?;
-    Python::attach(|py| depythonize(result.bind(py)))
-        .map_err(|error| HandlerError::terminal(format!("step returned invalid JSON: {error}")))
+    Python::attach(|py| step_value(result.bind(py)))
+}
+
+fn step_value(result: &Bound<'_, PyAny>) -> Result<Value, HandlerError> {
+    depythonize(result).map_err(|error| HandlerError::terminal(format!("step returned invalid JSON: {error}")))
+}
+
+// Use the same Value conversion as the Rust store, independent of the application's Psycopg adapters.
+#[pyfunction]
+fn encode_step_value(result: &Bound<'_, PyAny>) -> PyResult<String> {
+    let value = step_value(result).map_err(|error| handler_error(&error))?;
+    serde_json::to_string(&value).map_err(value_error)
+}
+
+#[pyfunction]
+fn decode_step_value<'py>(py: Python<'py>, encoded: &str) -> PyResult<Bound<'py, PyAny>> {
+    let value: Value = serde_json::from_str(encoded).map_err(value_error)?;
+    pythonize(py, &value).map_err(value_error)
 }
 
 fn result_to_python(result: Option<TaskResult>) -> PyResult<Py<PyAny>> {
@@ -865,6 +881,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonTaskChanges>()?;
     module.add_class::<PythonTaskContext>()?;
     module.add_class::<PythonWorker>()?;
+    module.add_function(wrap_pyfunction!(encode_step_value, module)?)?;
+    module.add_function(wrap_pyfunction!(decode_step_value, module)?)?;
     module.add("TaskSuspended", module.py().get_type::<TaskSuspended>())?;
     module.add("NonRetryableError", module.py().get_type::<NonRetryableError>())?;
     Ok(())
