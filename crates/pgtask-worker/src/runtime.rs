@@ -683,7 +683,7 @@ impl Worker {
             .ok_or(WorkerError::MissingHandler)?
             .clone();
         let lost = CancellationToken::new();
-        active_leases.lock().await.insert(
+        if let Some(previous) = active_leases.lock().await.insert(
             task.id,
             ActiveLease {
                 renewal: LeaseRenewal {
@@ -696,7 +696,9 @@ impl Worker {
                 lost: lost.clone(),
                 last_renewed: Instant::now(),
             },
-        );
+        ) {
+            previous.lost.cancel();
+        }
         self.health.set_active_leases(true);
         let span = info_span!(
             "pgtask.execute",
@@ -717,7 +719,12 @@ impl Worker {
                 let task_id = task.id;
                 let result = execute(store, transition_writer, handler, task, lease_token, lost).await;
                 let mut leases = active_leases.lock().await;
-                leases.remove(&task_id);
+                if leases
+                    .get(&task_id)
+                    .is_some_and(|lease| lease.renewal.lease_token == lease_token)
+                {
+                    leases.remove(&task_id);
+                }
                 health.set_active_leases(!leases.is_empty());
                 result
             }
