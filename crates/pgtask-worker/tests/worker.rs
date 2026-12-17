@@ -901,6 +901,77 @@ async fn lease_renewal_propagates_database_cancellation_to_the_handler() {
 }
 
 #[tokio::test]
+async fn retried_task_keeps_its_lease_when_the_previous_attempt_ends() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let suffix = Uuid::new_v4();
+    let queue_name = QueueName::new(format!("retried-lease-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("retried-lease-handler-{suffix}")).unwrap();
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+    let task_id = store.enqueue(&request).await.unwrap().task_id;
+    let first_started = Arc::new(Notify::new());
+    let second_started = Arc::new(Notify::new());
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handler_first_started = Arc::clone(&first_started);
+    let handler_second_started = Arc::clone(&second_started);
+    let handler_attempts = Arc::clone(&attempts);
+    let mut registry = HandlerRegistry::new();
+    registry.register(task_name, HandlerVersion::default(), RetryPolicy::Never, move |task| {
+        let first_started = Arc::clone(&handler_first_started);
+        let second_started = Arc::clone(&handler_second_started);
+        let attempts = Arc::clone(&handler_attempts);
+        async move {
+            attempts.lock().unwrap().push(task.attempt);
+            if task.attempt == 1 {
+                first_started.notify_one();
+                second_started.notified().await;
+                return Ok(json!({"attempt": 1}));
+            }
+            second_started.notify_one();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(json!({"attempt": task.attempt}))
+        }
+    });
+    let mut config = WorkerConfig::new(queue_name);
+    config.concurrency = NonZeroU16::new(2).unwrap();
+    config.lease_duration = Duration::from_millis(150);
+    config.poll_interval = Duration::from_millis(10);
+    let worker = Worker::new(store.clone(), registry, config).unwrap();
+    let shutdown = CancellationToken::new();
+    let worker_shutdown = shutdown.clone();
+    let worker_task = tokio::spawn(async move { worker.run(worker_shutdown).await });
+
+    tokio::time::timeout(TEST_TIMEOUT, first_started.notified())
+        .await
+        .unwrap();
+    assert!(store.cancel(task_id).await.unwrap());
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pgtask.admin_retry_task($1, 'test')")
+            .bind(task_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    );
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, store.wait_for_task_result(task_id, Some(TEST_TIMEOUT)))
+        .await
+        .unwrap()
+        .unwrap();
+    let pgtask_postgres::TaskResultWait::Ready(result) = result else {
+        panic!("expected retried task to finish, got {result:?}");
+    };
+    assert_eq!(result.state, TaskState::Succeeded);
+    assert_eq!(result.result, Some(json!({"attempt": 2})));
+    assert_eq!(*attempts.lock().unwrap(), vec![1, 2]);
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn another_worker_recovers_a_task_after_runtime_termination() {
     let Some(database_url) = database_url() else {
         return;
