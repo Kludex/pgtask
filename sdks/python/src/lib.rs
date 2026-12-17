@@ -10,10 +10,11 @@ use std::{
 
 use pgtask::{
     core::{
-        ConcurrencyKey, EnqueueRequest, HandlerVersion, QueueName, RetryPolicy, SignalName, StepName, Task, TaskId,
-        TaskName, TaskResult,
+        ConcurrencyKey, EnqueueRequest, HandlerVersion, MisfirePolicy, QueueName, RetryPolicy, Schedule,
+        ScheduleConfig, ScheduleDefinition, ScheduleId, ScheduleName, SignalName, StepName, Task, TaskId, TaskName,
+        TaskResult,
     },
-    postgres::{Store, StoreConfig, TaskChanges, TaskResultWait},
+    postgres::{PostgresError, Store, StoreConfig, TaskChanges, TaskResultWait},
     worker::{HandlerError, HandlerRegistry, TaskContext, Worker, WorkerConfig},
 };
 use pyo3::{
@@ -23,9 +24,9 @@ use pyo3::{
     types::{PyAny, PyDict, PyModule, PyTuple},
 };
 use pythonize::{depythonize, pythonize};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339, macros::format_description};
 use tokio_util::sync::CancellationToken;
 
 pub use pgtask::core::{STORAGE_PROTOCOL_MAX_VERSION, STORAGE_PROTOCOL_MIN_VERSION, STORAGE_PROTOCOL_VERSION};
@@ -67,6 +68,7 @@ struct PythonHandler {
 struct PythonWorker {
     concurrency: NonZeroU16,
     config: StoreConfig,
+    declared_schedules: Vec<ScheduleConfig>,
     handlers: Mutex<Vec<PythonHandler>>,
     lease_duration: Duration,
     poll_interval: Duration,
@@ -115,6 +117,34 @@ enum PythonRetryDelay {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PythonScheduleConfig {
+    id: Option<String>,
+    name: String,
+    cron: Option<String>,
+    interval_milliseconds: Option<u64>,
+    misfire_policy: String,
+    catch_up_limit: Option<u16>,
+    task: EnqueueRequest,
+    start_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PythonSchedule {
+    id: String,
+    name: String,
+    cron: Option<String>,
+    interval_milliseconds: Option<u64>,
+    misfire_policy: &'static str,
+    catch_up_limit: Option<u16>,
+    task: EnqueueRequest,
+    next_run_at: String,
+    paused_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
 struct PythonWorkerOptions {
     concurrency: u16,
     poll_interval: f64,
@@ -127,6 +157,8 @@ struct PythonWorkerOptions {
     retention_batch_size: u16,
     retention_interval: f64,
     shutdown_grace: f64,
+    #[serde(default)]
+    declared_schedules: Vec<PythonScheduleConfig>,
 }
 
 struct PythonFutureGuard {
@@ -334,6 +366,50 @@ impl PythonClient {
                 .map_err(runtime_error)
         })
     }
+
+    fn put_schedule<'py>(&self, py: Python<'py>, config: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let config: PythonScheduleConfig = depythonize(config).map_err(value_error)?;
+        let config = parse_schedule_config(config)?;
+        let store = self.store.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let schedule = store.put_schedule(&config).await.map_err(schedule_store_error)?;
+            schedule_to_python(Some(schedule))
+        })
+    }
+
+    fn get_schedule<'py>(&self, py: Python<'py>, schedule_id: &str) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let schedule_id: ScheduleId = schedule_id.parse().map_err(value_error)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let schedule = store.get_schedule(schedule_id).await.map_err(runtime_error)?;
+            schedule_to_python(schedule)
+        })
+    }
+
+    fn set_schedule_paused<'py>(
+        &self,
+        py: Python<'py>,
+        schedule_id: &str,
+        paused: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let schedule_id: ScheduleId = schedule_id.parse().map_err(value_error)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let schedule = store
+                .set_schedule_paused(schedule_id, paused)
+                .await
+                .map_err(runtime_error)?;
+            schedule_to_python(schedule)
+        })
+    }
+
+    fn delete_schedule<'py>(&self, py: Python<'py>, schedule_id: &str) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.store.clone();
+        let schedule_id: ScheduleId = schedule_id.parse().map_err(value_error)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            store.delete_schedule(schedule_id).await.map_err(runtime_error)
+        })
+    }
 }
 
 #[pymethods]
@@ -473,6 +549,11 @@ impl PythonWorker {
     #[new]
     fn new(database_url: String, queue_names: Vec<String>, options: &Bound<'_, PyAny>) -> PyResult<Self> {
         let options: PythonWorkerOptions = depythonize(options).map_err(value_error)?;
+        let declared_schedules = options
+            .declared_schedules
+            .into_iter()
+            .map(parse_schedule_config)
+            .collect::<PyResult<_>>()?;
         Ok(Self {
             concurrency: NonZeroU16::new(options.concurrency)
                 .ok_or_else(|| PyValueError::new_err("concurrency must be positive"))?,
@@ -482,6 +563,7 @@ impl PythonWorker {
                 options.max_query_connections,
                 options.max_listener_connections,
             )?,
+            declared_schedules,
             handlers: Mutex::new(Vec::new()),
             lease_duration: Duration::try_from_secs_f64(options.lease_duration).map_err(value_error)?,
             poll_interval: Duration::try_from_secs_f64(options.poll_interval).map_err(value_error)?,
@@ -571,6 +653,7 @@ impl PythonWorker {
         }
         let locals = pyo3_async_runtimes::TaskLocals::with_running_loop(py)?.copy_context(py)?;
         let store_config = self.config.clone();
+        let declared_schedules = self.declared_schedules.clone();
         let queues = self.queues.clone();
         let concurrency = self.concurrency;
         let lease_duration = self.lease_duration;
@@ -604,6 +687,7 @@ impl PythonWorker {
             config.retention_interval = retention.interval;
             config.shutdown_grace = shutdown_grace;
             config.health_address = health_address;
+            config.declared_schedules = declared_schedules;
             Worker::new(store, registry, config)
                 .map_err(runtime_error)?
                 .run(shutdown)
@@ -729,6 +813,112 @@ async fn run_python_operation(
     })?;
     Python::attach(|py| depythonize(result.bind(py)))
         .map_err(|error| HandlerError::terminal(format!("step returned invalid JSON: {error}")))
+}
+
+fn parse_schedule_config(config: PythonScheduleConfig) -> PyResult<ScheduleConfig> {
+    let id = config
+        .id
+        .map(|value| value.parse::<ScheduleId>().map_err(value_error))
+        .transpose()?
+        .unwrap_or_default();
+    let name = ScheduleName::new(config.name).map_err(value_error)?;
+    let definition = match (config.cron, config.interval_milliseconds) {
+        (Some(expression), None) => ScheduleDefinition::cron(expression).map_err(value_error)?,
+        (None, Some(milliseconds)) => {
+            ScheduleDefinition::interval(Duration::from_millis(milliseconds)).map_err(value_error)?
+        }
+        _ => return Err(PyValueError::new_err("specify exactly one of cron or interval")),
+    };
+    let misfire_policy = match (config.misfire_policy.as_str(), config.catch_up_limit) {
+        ("skip", None) => MisfirePolicy::Skip,
+        ("latest", None) => MisfirePolicy::Latest,
+        ("catch_up", Some(limit)) => MisfirePolicy::CatchUp {
+            limit: NonZeroU16::new(limit).ok_or_else(|| PyValueError::new_err("catch_up_limit must be positive"))?,
+        },
+        ("catch_up", None) => {
+            return Err(PyValueError::new_err(
+                "catch_up_limit is required when misfire_policy is 'catch_up'",
+            ));
+        }
+        ("skip" | "latest", Some(_)) => {
+            return Err(PyValueError::new_err(
+                "catch_up_limit is only valid when misfire_policy is 'catch_up'",
+            ));
+        }
+        (other, _) => return Err(PyValueError::new_err(format!("unknown misfire_policy {other:?}"))),
+    };
+    let start_at = config
+        .start_at
+        .map(|value| OffsetDateTime::parse(&value, &Rfc3339).map_err(value_error))
+        .transpose()?;
+    Ok(ScheduleConfig {
+        id,
+        name,
+        definition,
+        misfire_policy,
+        task: config.task,
+        start_at,
+    })
+}
+
+fn format_timestamp(value: OffsetDateTime) -> PyResult<String> {
+    let value = value.to_offset(UtcOffset::UTC);
+    let nanos = value.nanosecond();
+    let description = if nanos == 0 {
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z")
+    } else if nanos.is_multiple_of(1_000_000) {
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z")
+    } else if nanos.is_multiple_of(1_000) {
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z")
+    } else {
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z")
+    };
+    value.format(description).map_err(runtime_error)
+}
+
+fn schedule_to_python(schedule: Option<Schedule>) -> PyResult<Py<PyAny>> {
+    let Some(schedule) = schedule else {
+        return Python::attach(|py| Ok(py.None()));
+    };
+    let (cron, interval_milliseconds) = match schedule.config.definition {
+        ScheduleDefinition::Cron { expression } => (Some(expression), None),
+        ScheduleDefinition::Interval { every } => {
+            (None, Some(u64::try_from(every.as_millis()).map_err(runtime_error)?))
+        }
+    };
+    let (misfire_policy, catch_up_limit) = match schedule.config.misfire_policy {
+        MisfirePolicy::Skip => ("skip", None),
+        MisfirePolicy::Latest => ("latest", None),
+        MisfirePolicy::CatchUp { limit } => ("catch_up", Some(limit.get())),
+    };
+    let value = PythonSchedule {
+        id: schedule.config.id.to_string(),
+        name: schedule.config.name.as_str().to_owned(),
+        cron,
+        interval_milliseconds,
+        misfire_policy,
+        catch_up_limit,
+        task: schedule.config.task,
+        next_run_at: format_timestamp(schedule.next_run_at)?,
+        paused_at: schedule.paused_at.map(format_timestamp).transpose()?,
+        created_at: format_timestamp(schedule.created_at)?,
+        updated_at: format_timestamp(schedule.updated_at)?,
+    };
+    Python::attach(|py| {
+        let value = serde_json::to_value(value).map_err(runtime_error)?;
+        pythonize(py, &value).map(Bound::unbind).map_err(value_error)
+    })
+}
+
+fn schedule_store_error(error: PostgresError) -> PyErr {
+    match error {
+        PostgresError::Schedule(_)
+        | PostgresError::InvalidMaxAttempts
+        | PostgresError::ConcurrencyLimitWithoutKey
+        | PostgresError::InvalidConcurrencyLimit
+        | PostgresError::InvalidHandlerVersion => value_error(error),
+        other => runtime_error(other),
+    }
 }
 
 fn result_to_python(result: Option<TaskResult>) -> PyResult<Py<PyAny>> {

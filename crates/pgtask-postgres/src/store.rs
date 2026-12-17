@@ -1422,7 +1422,7 @@ impl Store {
         let rows: Vec<TaskRow> = sqlx::query_as(
             r"
             SELECT id, queue_name, task_name, handler_version, payload, headers, state, priority,
-                run_at, attempt,
+                run_at, scheduled_for, attempt,
                 COALESCE((to_jsonb(claimed)->>'failed_attempts')::integer, attempt) AS failed_attempts,
                 max_attempts,
                 to_jsonb(claimed)->>'concurrency_key' AS concurrency_key,
@@ -1456,7 +1456,7 @@ impl Store {
         let row: Option<TaskRow> = sqlx::query_as(
             r"
             SELECT id, queue_name, task_name, handler_version, payload, headers, state, priority,
-                run_at, attempt,
+                run_at, scheduled_for, attempt,
                 COALESCE((to_jsonb(task)->>'failed_attempts')::integer, attempt) AS failed_attempts,
                 max_attempts,
                 to_jsonb(task)->>'concurrency_key' AS concurrency_key,
@@ -2412,6 +2412,7 @@ struct TaskRow {
     state: String,
     priority: i16,
     run_at: OffsetDateTime,
+    scheduled_for: Option<OffsetDateTime>,
     attempt: i32,
     failed_attempts: i32,
     max_attempts: i32,
@@ -2461,6 +2462,7 @@ impl TryFrom<TaskRow> for Task {
             state: parse_state(&row.state)?,
             priority: row.priority,
             run_at: row.run_at,
+            scheduled_for: row.scheduled_for,
             attempt: u16::try_from(row.attempt).map_err(invalid_number)?,
             failed_attempts: u16::try_from(row.failed_attempts).map_err(invalid_number)?,
             max_attempts: u16::try_from(row.max_attempts).map_err(invalid_number)?,
