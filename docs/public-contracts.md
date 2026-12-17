@@ -62,8 +62,9 @@ async def run(database_url: str) -> None:
 ```
 
 The supported imports are `BatchTransactionConnection`, `Checkpoint`, `Client`, `EnqueueRequest`, `ExponentialBackoff`,
-`JSONValue`, `NonRetryableError`, `Task`, `TaskDefinition`, `TaskHandle`, `TaskHandler`, `TaskRegistry`, `TaskResult`,
-`TaskState`, `TaskSuspended`, `TaskUpdate`, `TransactionConnection`, `Worker`, and `get_current_task`.
+`JSONValue`, `MisfirePolicy`, `NonRetryableError`, `Schedule`, `ScheduleConfig`, `Task`, `TaskDefinition`, `TaskHandle`,
+`TaskHandler`, `TaskRegistry`, `TaskResult`, `TaskState`, `TaskSuspended`, `TaskUpdate`, `TransactionConnection`,
+`Worker`, and `get_current_task`.
 `pgtask._native` is private. `Client.enqueue_many()` and `Client.enqueue_many_on()` preserve request order and commit a
 batch atomically.
 

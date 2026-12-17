@@ -2123,14 +2123,18 @@ async fn worker_reconciles_code_declared_schedules_before_starting() {
     let task_name = TaskName::new(format!("declared-handler-{suffix}")).unwrap();
     let executed = std::sync::Arc::new(Notify::new());
     let handler_executed = std::sync::Arc::clone(&executed);
+    let observed_scheduled_for = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let handler_scheduled_for = std::sync::Arc::clone(&observed_scheduled_for);
     let mut registry = HandlerRegistry::new();
     registry.register(
         task_name.clone(),
         HandlerVersion::default(),
         RetryPolicy::Never,
-        move |_| {
+        move |task| {
             let handler_executed = std::sync::Arc::clone(&handler_executed);
+            let handler_scheduled_for = std::sync::Arc::clone(&handler_scheduled_for);
             async move {
+                *handler_scheduled_for.lock().unwrap() = task.scheduled_for;
                 handler_executed.notify_one();
                 Ok(json!({}))
             }
@@ -2143,7 +2147,11 @@ async fn worker_reconciles_code_declared_schedules_before_starting() {
         ScheduleDefinition::interval(Duration::from_hours(1)).unwrap(),
         request,
     );
-    schedule_config.start_at = Some(OffsetDateTime::now_utc() + TimeDelta::milliseconds(100));
+    let start_at = OffsetDateTime::now_utc() + TimeDelta::milliseconds(100);
+    let start_at = start_at
+        .replace_nanosecond((start_at.nanosecond() / 1_000) * 1_000)
+        .unwrap();
+    schedule_config.start_at = Some(start_at);
     let schedule_id = schedule_config.id;
     let mut worker_config = WorkerConfig::new(queue_name);
     worker_config.declared_schedules.push(schedule_config);
@@ -2153,6 +2161,7 @@ async fn worker_reconciles_code_declared_schedules_before_starting() {
     let worker_task = tokio::spawn(async move { worker.run(worker_shutdown).await });
 
     tokio::time::timeout(TEST_TIMEOUT, executed.notified()).await.unwrap();
+    assert_eq!(*observed_scheduled_for.lock().unwrap(), Some(start_at));
     assert!(store.get_schedule(schedule_id).await.unwrap().is_some());
     assert!(store.delete_schedule(schedule_id).await.unwrap());
     shutdown.cancel();

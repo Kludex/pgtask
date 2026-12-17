@@ -322,6 +322,71 @@ It returns `None` outside a handler, so library code can fall back instead of fa
 The task is stored in a `ContextVar` that the worker sets around each invocation, so two handlers running
 under `concurrency > 1` each see their own task, and a `step` operation sees the task that started it.
 
+## Schedule recurring tasks
+
+You declare recurring schedules on a `Worker` so they reconcile on startup, or manage them dynamically through `Client`:
+
+```python
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import timedelta
+
+from pgtask import Client, ScheduleConfig, Task, TaskRegistry, Worker
+
+tasks = TaskRegistry(queue_name="reports")
+
+
+@tasks.task("reports.rollup")
+async def rollup(task: Task, payload: dict[str, str]) -> dict[str, str]:
+    occurrence = task.scheduled_for.isoformat() if task.scheduled_for is not None else "manual"
+    return {"region": payload["region"], "scheduled_for": occurrence}
+
+
+nightly = ScheduleConfig(
+    name="reports.nightly",
+    task=rollup.request({"region": "eu"}),
+    cron="0 0 2 * * *",
+    misfire_policy="latest",
+)
+
+
+async def main() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+
+    heartbeat = await client.put_schedule(
+        ScheduleConfig(
+            name="reports.heartbeat",
+            task=rollup.request({"region": "global"}),
+            interval=timedelta(minutes=5),
+            misfire_policy="skip",
+        )
+    )
+    await client.pause_schedule(heartbeat.id)
+    await client.resume_schedule(heartbeat.id)
+    await client.delete_schedule(heartbeat.id)
+
+    await Worker(database_url, tasks, declared_schedules=[nightly]).run()
+
+
+asyncio.run(main())
+```
+
+`ScheduleConfig` accepts either a six-field UTC `cron` expression (second, minute, hour, day of month, month, day of
+week) or a positive whole-millisecond `interval` `timedelta`. `misfire_policy` defaults to `"latest"` and also accepts
+`"skip"` or `"catch_up"` with a `catch_up_limit` between `1` and `65535`. See [Scheduling without a
+leader](../concepts/schedules.md) for how occurrences and misfire policies behave.
+
+`Client.put_schedule` upserts by schedule `name` and returns a `Schedule` with its persisted `id` and `next_run_at`.
+`Client` also exposes `get_schedule`, `pause_schedule`, `resume_schedule`, and `delete_schedule`. `Worker` reconciles
+`declared_schedules` before claiming work and rejects any schedule targeting another queue or an unregistered handler.
+
+When a handler runs a scheduled occurrence, `task.scheduled_for` holds the UTC timestamp of that occurrence instead of
+the time the worker claimed it. Manually enqueued tasks have `task.scheduled_for is None`.
+
 ## Enqueue in an application transaction
 
 Pass your Psycopg connection and the task commits with your data:
