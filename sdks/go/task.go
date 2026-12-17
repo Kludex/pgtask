@@ -238,8 +238,8 @@ func (definition TaskDefinition[Payload, Result]) requestValue(
 	if maxAttempts == 0 {
 		maxAttempts = 5
 	}
-	if maxAttempts < 1 {
-		return enqueueRequestValue{}, errors.New("max attempts must be positive")
+	if maxAttempts < 1 || maxAttempts > 65535 {
+		return enqueueRequestValue{}, errors.New("max attempts must be between 1 and 65535")
 	}
 	if options.ConcurrencyKey != nil &&
 		(*options.ConcurrencyKey == "" || len(*options.ConcurrencyKey) > 255 || strings.ContainsRune(*options.ConcurrencyKey, '\x00')) {
