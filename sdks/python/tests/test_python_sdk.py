@@ -1128,6 +1128,16 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
     )
 
     async with await AsyncConnection.connect(database_url) as connection:
+        with pytest.raises(ValueError, match="max_attempts must be between 1 and 65535"):
+            await Client.enqueue_on(
+                cast(TransactionConnection, connection),
+                limited.request({"index": 98}, max_attempts=65536),
+            )
+        with pytest.raises(ValueError, match="max_attempts must be between 1 and 65535"):
+            await Client.enqueue_many_on(
+                cast(BatchTransactionConnection, connection),
+                [limited.request({"index": 98}, max_attempts=65536)],
+            )
         with pytest.raises(ValueError, match="concurrency_limit requires concurrency_key"):
             await Client.enqueue_on(
                 cast(TransactionConnection, connection),

@@ -506,6 +506,8 @@ class Client:
     async def enqueue_on(connection: TransactionConnection, request: EnqueueRequest[Any]) -> tuple[str, bool]:
         from psycopg.types.json import Jsonb
 
+        if not 1 <= request.max_attempts <= 65535:
+            raise ValueError("max_attempts must be between 1 and 65535")
         if request.concurrency_limit is not None and request.concurrency_key is None:
             raise ValueError("concurrency_limit requires concurrency_key")
         if request.concurrency_key is not None:
@@ -560,6 +562,8 @@ class Client:
 
         has_keyed = any(request.concurrency_key is not None for request in requests)
         for request in requests:
+            if not 1 <= request.max_attempts <= 65535:
+                raise ValueError("max_attempts must be between 1 and 65535")
             if request.concurrency_limit is not None and request.concurrency_key is None:
                 raise ValueError("concurrency_limit requires concurrency_key")
         function = "pgtask.enqueue_many_keyed" if has_keyed else "pgtask.enqueue_many"

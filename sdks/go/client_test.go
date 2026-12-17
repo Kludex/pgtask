@@ -207,6 +207,15 @@ func TestTaskDefinitions(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected max attempts error")
 	}
+	_, err = definition.EnqueueOn(
+		context.Background(),
+		errorExecutor{},
+		reportPayload{},
+		pgtask.EnqueueOptions{MaxAttempts: 65536},
+	)
+	if err == nil {
+		t.Fatal("expected max attempts upper bound error")
+	}
 	badPayloadDefinition, err := pgtask.DefineTask[badJSON, reportResult]("reports.bad-payload", pgtask.DefinitionOptions{})
 	if err != nil {
 		t.Fatal(err)

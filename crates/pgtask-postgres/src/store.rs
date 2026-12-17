@@ -1443,13 +1443,26 @@ impl Store {
         .instrument(span)
         .await?;
 
-        rows.into_iter()
-            .map(|row| {
-                let task = Task::try_from(row)?;
-                pgtask_otel::record_claimed(task.queue_name.as_str(), task.task_name.as_str());
-                Ok(task)
-            })
-            .collect()
+        let mut claimed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let task_id = row.id;
+            let row_queue = row.queue_name.clone();
+            match Task::try_from(row) {
+                Ok(task) => {
+                    pgtask_otel::record_claimed(task.queue_name.as_str(), task.task_name.as_str());
+                    claimed.push(task);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        pgtask.task.id = %task_id,
+                        pgtask.queue.name = %row_queue,
+                        "claimed task row could not be decoded"
+                    );
+                }
+            }
+        }
+        Ok(claimed)
     }
 
     pub async fn get_task(&self, task_id: TaskId) -> Result<Option<Task>, PostgresError> {
