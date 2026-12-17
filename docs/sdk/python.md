@@ -298,6 +298,52 @@ Each resume is a new claim, so `task.attempt` counts suspensions as well as retr
 
 Keep names and occurrences stable. Code outside a completed `step` can run again. Use `handler_version` when a deployment changes the order or meaning of durable operations.
 
+## Checkpoint a database write
+
+Use `task.step_on` when retrying a database write would apply it twice. Here the counter increment and its
+checkpoint commit together. A retry after commit returns the saved count without incrementing it again.
+
+```python
+import os
+
+from psycopg import AsyncConnection
+
+from pgtask import Task
+
+
+async def count_download(task: Task, report_id: str) -> int:
+    async with await AsyncConnection.connect(os.environ["PGTASK_DATABASE_URL"]) as connection:
+        async def increment() -> int:
+            cursor = await connection.execute(
+                "UPDATE reports SET downloads = downloads + 1 WHERE id = %s RETURNING downloads",
+                (report_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise LookupError(report_id)
+            return row[0]
+
+        async with connection.transaction():
+            return await task.step_on(connection, "count-download", increment)
+```
+
+Apply migration `0022` first. Use an open Psycopg transaction on the worker's database with the worker grants
+and permission to write the application data. Put all the writes to protect inside the callback on that connection.
+Only the JSON result goes into the checkpoint. It uses the same JSON conversion, 1 MiB limit and `occurrence`
+rules as `step`, regardless of the connection's custom JSON adapters.
+
+`step_on` uses a savepoint to roll back the callback's writes if the operation fails, the lease is lost, or
+another call wins the same checkpoint. The caller owns the outer transaction. Rolling that back also discards
+a newly written checkpoint, so the operation can run again.
+
+At PostgreSQL's default `READ COMMITTED` isolation level, a lost race returns the winner's value. At
+`REPEATABLE READ` or `SERIALIZABLE`, the winner may be outside your transaction's snapshot. If Psycopg raises
+`SerializationFailure`, retry the entire outer transaction so it can see the committed checkpoint.
+
+Commit promptly. The checkpoint locks the running attempt until the transaction ends. Lease renewal can continue,
+but cancellation and recovery may have to wait. Keep other durable calls and network requests outside the
+transaction. PostgreSQL cannot roll back external effects such as an HTTP request.
+
 ## Reach the task from anywhere below the handler
 
 Your handler receives the `Task` as an argument, which is all you need when you control every frame. When a

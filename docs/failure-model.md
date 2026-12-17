@@ -31,6 +31,7 @@ A stale handler receives a lease-lost result and must stop. Fencing prevents sta
 | Cancel pending | Task remains pending | Task is cancelled | Normal claim or no action |
 | Request running cancellation | Handler keeps running | Cancellation is visible | Heartbeat cancels the handler |
 | Write checkpoint | Step remains absent | Step result is durable | Step runs again or is replayed |
+| [Transactional step](sdk/python.md#checkpoint-a-database-write) | Both the application write and checkpoint roll back | Both are durable | Retry the operation or replay its committed result |
 | Sleep | Task remains running | Task is pending at wake time | Lease expiry or later claim |
 | Register signal wait | Task remains running | Task is waiting | Lease expiry or signal delivery |
 | Register child-result wait | Task remains running | Parent is waiting for its direct child | Child completion or database timeout |

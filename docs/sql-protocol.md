@@ -7,7 +7,8 @@ Clients never touch tables. Mutations go through `SECURITY DEFINER` functions; o
 
 ## Enqueue
 
-Enqueue is the one call your application code makes most, and the only one you should run inside your own transaction:
+An enqueue can share a transaction with the application write that requires the task. For writes inside a running
+task, see [transactional checkpoints](#transactional-checkpoints).
 
 ```sql
 SELECT *
@@ -87,12 +88,35 @@ Workers check for the function on first use. On an older database they keep usin
 
 ## Lease-owned transitions
 
-`renew_leases`, `complete_task`, `complete_tasks`, `fail_task`, `fail_tasks`, `suspend_task`, `commit_checkpoint`,
+`renew_leases`, `complete_task`, `complete_tasks`, `fail_task`, `fail_tasks`, `suspend_task`, `commit_checkpoint`, `try_commit_checkpoint`,
 `spawn_task`, `wait_for_signal`, and
 `wait_for_result` all require the task ID, the attempt number, **and** the lease token.
 
 They apply only while that exact lease still owns the task. A stalled worker that wakes after its lease expired matches
 zero rows and cannot overwrite the worker that took over.
+
+## Transactional checkpoints
+
+Migration `0022` adds `pgtask.try_commit_checkpoint` for worker connections. It takes the same arguments as
+`commit_checkpoint` and applies the same 1 MiB step value limit. Use it when the operation writes to PostgreSQL
+in the same transaction as the checkpoint.
+
+Read `get_checkpoint` first and replay a hit. On a miss, create a savepoint, perform the application write and
+call `try_commit_checkpoint`. The result tells the caller what to do even when two writers produced equal values.
+
+| Result | Action |
+| --- | --- |
+| `created = true` | Commit the application write and checkpoint together. |
+| `created = false` | Roll back to the savepoint and return the winning `value`. |
+| No row | Roll back the operation. The attempt no longer owns the lease. |
+
+The conflict result assumes `READ COMMITTED` isolation. At `REPEATABLE READ` or `SERIALIZABLE`, a concurrent
+winner can cause SQLSTATE `40001`. Retry the whole transaction with a fresh snapshot.
+
+The function locks the running attempt through commit. This lets the worker
+renew leases while the transaction is open. End the transaction promptly because cancellation, lease recovery
+and other transitions that end the attempt can wait on that lock. A successful insert queues a notification on
+the checkpoint shard in that transaction.
 
 ## Checkpoint notifications
 
@@ -102,7 +126,7 @@ or result waits that resolve while the task runs, and signals emitted to a task.
 transaction and may be coalesced or missed.
 
 Some checkpoints send no wakeup: those PostgreSQL records itself when a child finishes or a wait times out, and those
-written by direct SQL calls. Readers see them at the task's next wakeup or periodic refresh.
+written by direct calls to `commit_checkpoint`. Readers see them at the task's next wakeup or periodic refresh.
 
 The shard is `'pgtask_checkpoint_' || lpad(((hashtextextended(task_id::text, 0) & 63)::integer)::text, 2, '0')`, the
 same suffix as `pgtask.result_channel(task_id)`. An observer role can compute it without calling that producer

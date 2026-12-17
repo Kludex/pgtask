@@ -168,6 +168,7 @@ struct PythonFutureGuard {
 #[pyclass(name = "TaskContext")]
 struct PythonTaskContext {
     inner: TaskContext,
+    lease_token: pgtask::core::LeaseToken,
 }
 
 impl Drop for PythonFutureGuard {
@@ -414,6 +415,18 @@ impl PythonClient {
 
 #[pymethods]
 impl PythonTaskContext {
+    // Keep the lease out of the public Python Task and use the same name validation as step.
+    fn step_lease(&self, name: String, occurrence: i32) -> PyResult<String> {
+        StepName::new(name).map_err(value_error)?;
+        if occurrence < 0 {
+            return Err(PyValueError::new_err("step occurrence must be non-negative"));
+        }
+        if self.inner.cancellation_token().is_cancelled() {
+            return Err(PyRuntimeError::new_err("task lease is no longer active"));
+        }
+        Ok(self.lease_token.to_string())
+    }
+
     fn step<'py>(
         &self,
         py: Python<'py>,
@@ -731,9 +744,18 @@ async fn run_python_handler(
     task.headers = pgtask::otel::inject_span_context(&task.headers, &tracing::Span::current());
     let (future, _guard) = Python::attach(|py| {
         let handler_locals = locals.clone().with_context(locals.context(py).call_method0("copy")?);
+        let lease_token = task
+            .lease_token
+            .ok_or_else(|| PyRuntimeError::new_err("task has no lease"))?;
         let value = serde_json::to_value(task).map_err(runtime_error)?;
         let argument = pythonize(py, &value).map_err(value_error)?;
-        let durable_context = Py::new(py, PythonTaskContext { inner: context })?;
+        let durable_context = Py::new(
+            py,
+            PythonTaskContext {
+                inner: context,
+                lease_token,
+            },
+        )?;
         let coroutine = handler_locals
             .context(py)
             .call_method1("run", (function.bind(py), argument, durable_context))?;
@@ -811,8 +833,24 @@ async fn run_python_operation(
             failure
         })
     })?;
-    Python::attach(|py| depythonize(result.bind(py)))
-        .map_err(|error| HandlerError::terminal(format!("step returned invalid JSON: {error}")))
+    Python::attach(|py| step_value(result.bind(py)))
+}
+
+fn step_value(result: &Bound<'_, PyAny>) -> Result<Value, HandlerError> {
+    depythonize(result).map_err(|error| HandlerError::terminal(format!("step returned invalid JSON: {error}")))
+}
+
+// Use the same Value conversion as the Rust store, independent of the application's Psycopg adapters.
+#[pyfunction]
+fn encode_step_value(result: &Bound<'_, PyAny>) -> PyResult<String> {
+    let value = step_value(result).map_err(|error| handler_error(&error))?;
+    serde_json::to_string(&value).map_err(value_error)
+}
+
+#[pyfunction]
+fn decode_step_value<'py>(py: Python<'py>, encoded: &str) -> PyResult<Bound<'py, PyAny>> {
+    let value: Value = serde_json::from_str(encoded).map_err(value_error)?;
+    pythonize(py, &value).map_err(value_error)
 }
 
 fn parse_schedule_config(config: PythonScheduleConfig) -> PyResult<ScheduleConfig> {
@@ -1033,6 +1071,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PythonTaskChanges>()?;
     module.add_class::<PythonTaskContext>()?;
     module.add_class::<PythonWorker>()?;
+    module.add_function(wrap_pyfunction!(encode_step_value, module)?)?;
+    module.add_function(wrap_pyfunction!(decode_step_value, module)?)?;
     module.add("TaskSuspended", module.py().get_type::<TaskSuspended>())?;
     module.add("NonRetryableError", module.py().get_type::<NonRetryableError>())?;
     Ok(())
