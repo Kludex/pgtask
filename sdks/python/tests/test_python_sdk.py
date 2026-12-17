@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import os
 import traceback
+import uuid
 from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -27,6 +28,7 @@ from pgtask import (
     EnqueueRequest,
     ExponentialBackoff,
     JSONValue,
+    ScheduleConfig,
     Task,
     TaskRegistry,
     TaskUpdate,
@@ -49,7 +51,10 @@ def test_public_python_contract() -> None:
         "EnqueueRequest",
         "ExponentialBackoff",
         "JSONValue",
+        "MisfirePolicy",
         "NonRetryableError",
+        "Schedule",
+        "ScheduleConfig",
         "Task",
         "TaskDefinition",
         "TaskHandle",
@@ -93,6 +98,7 @@ def test_public_python_contract() -> None:
         "retention_batch_size",
         "retention_interval",
         "shutdown_grace",
+        "declared_schedules",
     )
 
 
@@ -115,6 +121,7 @@ async def test_python_worker_executes_a_registered_async_handler() -> None:
         assert task.state == "running"
         assert task.max_attempts == 5
         assert task.run_at == run_at
+        assert task.scheduled_for is None
         return {"echo": cast(JSONValue, payload), "attempt": task.attempt}
 
     @registry.task("python.retry", retry_delay=0.001)
@@ -1121,6 +1128,16 @@ async def test_python_concurrency_limits_across_workers_and_transactional_enqueu
     )
 
     async with await AsyncConnection.connect(database_url) as connection:
+        with pytest.raises(ValueError, match="max_attempts must be between 1 and 65535"):
+            await Client.enqueue_on(
+                cast(TransactionConnection, connection),
+                limited.request({"index": 98}, max_attempts=65536),
+            )
+        with pytest.raises(ValueError, match="max_attempts must be between 1 and 65535"):
+            await Client.enqueue_many_on(
+                cast(BatchTransactionConnection, connection),
+                [limited.request({"index": 98}, max_attempts=65536)],
+            )
         with pytest.raises(ValueError, match="concurrency_limit requires concurrency_key"):
             await Client.enqueue_on(
                 cast(TransactionConnection, connection),
@@ -1233,3 +1250,264 @@ async def test_python_worker_supports_exponential_backoff() -> None:
         ("python.exponential", "exponential", 5, 2, 20),
         ("python.exponential-defaults", "exponential", 1000, 2, 60000),
     ]
+
+
+@pytest.mark.anyio
+async def test_client_schedule_crud_and_validation() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+
+    queue_name = f"python-schedule-{os.urandom(8).hex()}"
+    request: EnqueueRequest[JSONValue] = EnqueueRequest(
+        "python.scheduled",
+        {"source": "interval"},
+        queue_name=queue_name,
+        priority=7,
+        max_attempts=3,
+        headers={"team": "billing"},
+    )
+
+    with pytest.raises(ValueError, match="exactly one of cron or interval"):
+        ScheduleConfig("missing-trigger", request)
+    with pytest.raises(ValueError, match="exactly one of cron or interval"):
+        ScheduleConfig("both-triggers", request, cron="0 */5 * * * *", interval=timedelta(seconds=10))
+    with pytest.raises(ValueError, match="greater than zero"):
+        ScheduleConfig("zero-interval", request, interval=timedelta(0))
+    with pytest.raises(ValueError, match="greater than zero"):
+        ScheduleConfig("negative-interval", request, interval=timedelta(seconds=-1))
+    with pytest.raises(ValueError, match="whole-millisecond precision"):
+        ScheduleConfig("subms-interval", request, interval=timedelta(microseconds=500))
+    with pytest.raises(ValueError, match="unknown misfire_policy"):
+        ScheduleConfig("bad-policy", request, interval=timedelta(seconds=10), misfire_policy=cast(Any, "drop"))
+    with pytest.raises(ValueError, match="catch_up_limit must be between 1 and 65535"):
+        ScheduleConfig("missing-limit", request, interval=timedelta(seconds=10), misfire_policy="catch_up")
+    with pytest.raises(ValueError, match="catch_up_limit must be between 1 and 65535"):
+        ScheduleConfig(
+            "zero-limit", request, interval=timedelta(seconds=10), misfire_policy="catch_up", catch_up_limit=0
+        )
+    with pytest.raises(ValueError, match="catch_up_limit must be between 1 and 65535"):
+        ScheduleConfig(
+            "huge-limit", request, interval=timedelta(seconds=10), misfire_policy="catch_up", catch_up_limit=65536
+        )
+    with pytest.raises(ValueError, match="only valid when misfire_policy is 'catch_up'"):
+        ScheduleConfig(
+            "extra-limit", request, interval=timedelta(seconds=10), misfire_policy="latest", catch_up_limit=2
+        )
+
+    with pytest.raises(ValueError):
+        await client.put_schedule(ScheduleConfig("bad name", request, interval=timedelta(seconds=10)))
+    with pytest.raises(ValueError):
+        await client.put_schedule(ScheduleConfig("bad-id", request, interval=timedelta(seconds=10), id="not-a-uuid"))
+    with pytest.raises(ValueError):
+        await client.put_schedule(ScheduleConfig("five-field-cron", request, cron="0 * * * *"))
+    with pytest.raises(ValueError):
+        await client.put_schedule(ScheduleConfig("feb-30-cron", request, cron="0 0 0 30 2 *"))
+    with pytest.raises(ValueError):
+        await client.put_schedule(
+            ScheduleConfig("naive-start", request, interval=timedelta(seconds=10), start_at=datetime(2026, 1, 1))
+        )
+    with pytest.raises(ValueError):
+        await client.put_schedule(
+            ScheduleConfig(
+                "zero-attempts",
+                EnqueueRequest("python.scheduled", {}, queue_name=queue_name, max_attempts=0),
+                interval=timedelta(seconds=10),
+            )
+        )
+    with pytest.raises(ValueError):
+        await client.get_schedule("not-a-uuid")
+    with pytest.raises(ValueError):
+        await client.pause_schedule("not-a-uuid")
+    with pytest.raises(ValueError):
+        await client.resume_schedule("not-a-uuid")
+    with pytest.raises(ValueError):
+        await client.delete_schedule("not-a-uuid")
+
+    missing_id = str(uuid.uuid4())
+    assert await client.get_schedule(missing_id) is None
+    assert await client.pause_schedule(missing_id) is None
+    assert await client.resume_schedule(missing_id) is None
+    assert await client.delete_schedule(missing_id) is False
+
+    start_at = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(microsecond=123000)
+    interval_config = ScheduleConfig(
+        name=f"interval-{os.urandom(6).hex()}",
+        task=request,
+        interval=timedelta(seconds=10),
+        misfire_policy="catch_up",
+        catch_up_limit=2,
+        start_at=start_at,
+    )
+    cron_config = ScheduleConfig(
+        name=f"cron-{os.urandom(6).hex()}",
+        task=EnqueueRequest("python.scheduled", {"source": "cron"}, queue_name=queue_name),
+        cron="0 */5 * * * *",
+    )
+    created_ids: list[str] = []
+    try:
+        span = NonRecordingSpan(
+            SpanContext(
+                trace_id=0x4BF92F3577B34DA6A3CE929D0E0E4736,
+                span_id=0x00F067AA0BA902B7,
+                is_remote=False,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                trace_state=TraceState(),
+            )
+        )
+        token = attach_context(set_span_in_context(span))
+        try:
+            created = await client.put_schedule(interval_config)
+        finally:
+            detach_context(token)
+        created_ids.append(created.id)
+        assert created.name == interval_config.name
+        assert created.cron is None
+        assert created.interval == timedelta(seconds=10)
+        assert created.misfire_policy == "catch_up"
+        assert created.catch_up_limit == 2
+        assert created.next_run_at == start_at
+        assert created.paused_at is None
+        assert created.task == EnqueueRequest(
+            "python.scheduled",
+            {"source": "interval"},
+            queue_name=queue_name,
+            handler_version=1,
+            priority=7,
+            max_attempts=3,
+            headers={"team": "billing"},
+        )
+
+        reconciled = await client.put_schedule(interval_config)
+        assert reconciled.id == created.id
+        assert reconciled.updated_at == created.updated_at
+
+        fetched = await client.get_schedule(created.id)
+        assert fetched == created
+
+        updated = await client.put_schedule(
+            ScheduleConfig(
+                name=interval_config.name,
+                task=EnqueueRequest("python.scheduled", {"source": "updated"}, queue_name=queue_name),
+                interval=timedelta(seconds=20),
+                misfire_policy="skip",
+                start_at=start_at,
+            )
+        )
+        assert updated.id == created.id
+        assert updated.interval == timedelta(seconds=20)
+        assert updated.misfire_policy == "skip"
+        assert updated.catch_up_limit is None
+        assert updated.task.payload == {"source": "updated"}
+
+        paused = await client.pause_schedule(created.id)
+        assert paused is not None
+        assert paused.paused_at is not None
+
+        resumed = await client.resume_schedule(created.id)
+        assert resumed is not None
+        assert resumed.paused_at is None
+
+        cron_schedule = await client.put_schedule(cron_config)
+        created_ids.append(cron_schedule.id)
+        assert cron_schedule.cron == "0 */5 * * * *"
+        assert cron_schedule.interval is None
+        assert cron_schedule.misfire_policy == "latest"
+        assert cron_schedule.catch_up_limit is None
+        assert cron_schedule.next_run_at > datetime.now(timezone.utc)
+
+        assert await client.delete_schedule(created.id) is True
+        assert await client.delete_schedule(created.id) is False
+        assert await client.get_schedule(created.id) is None
+    finally:
+        for schedule_id in created_ids:
+            await client.delete_schedule(schedule_id)
+
+
+@pytest.mark.anyio
+async def test_worker_runs_declared_and_dynamic_schedules_with_scheduled_for() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+
+    queue_name = f"python-sched-worker-{os.urandom(8).hex()}"
+    registry = TaskRegistry(queue_name)
+    observed: dict[str, datetime | None] = {}
+    both_ran = asyncio.Event()
+
+    @registry.task("python.scheduled-job")
+    async def scheduled_job(task: Task, payload: dict[str, str]) -> str:
+        observed[payload["kind"]] = task.scheduled_for
+        if len(observed) == 2:
+            both_ran.set()
+        return payload["kind"]
+
+    with pytest.raises(ValueError, match="targets another queue or an unregistered handler"):
+        Worker(
+            database_url,
+            registry,
+            declared_schedules=[
+                ScheduleConfig(
+                    name="wrong-queue",
+                    task=EnqueueRequest("python.scheduled-job", {}, queue_name="other-queue"),
+                    interval=timedelta(hours=1),
+                )
+            ],
+        )
+    with pytest.raises(ValueError, match="targets another queue or an unregistered handler"):
+        Worker(
+            database_url,
+            registry,
+            declared_schedules=[
+                ScheduleConfig(
+                    name="wrong-task",
+                    task=EnqueueRequest("python.unknown", {}, queue_name=queue_name),
+                    interval=timedelta(hours=1),
+                )
+            ],
+        )
+    with pytest.raises(ValueError):
+        Worker(
+            database_url,
+            registry,
+            declared_schedules=[
+                ScheduleConfig(
+                    name="invalid-cron",
+                    task=scheduled_job.request({"kind": "bad"}),
+                    cron="0 * * * *",
+                )
+            ],
+        )
+
+    declared_id = str(uuid.uuid4())
+    declared_start = (datetime.now(timezone.utc) + timedelta(milliseconds=100)).replace(microsecond=0)
+    declared = ScheduleConfig(
+        id=declared_id,
+        name=f"declared-{os.urandom(6).hex()}",
+        task=scheduled_job.request({"kind": "declared"}),
+        interval=timedelta(hours=1),
+        start_at=declared_start,
+    )
+    worker = Worker(database_url, registry, declared_schedules=[declared])
+    running = asyncio.create_task(worker.run())
+    dynamic_id: str | None = None
+    try:
+        dynamic_start = (datetime.now(timezone.utc) + timedelta(milliseconds=150)).replace(microsecond=873590)
+        dynamic = await client.put_schedule(
+            ScheduleConfig(
+                name=f"dynamic-{os.urandom(6).hex()}",
+                task=scheduled_job.request({"kind": "dynamic"}),
+                interval=timedelta(hours=1),
+                start_at=dynamic_start,
+            )
+        )
+        dynamic_id = dynamic.id
+        await asyncio.wait_for(both_ran.wait(), timeout=10.0)
+        assert observed == {"declared": declared_start, "dynamic": dynamic_start}
+        assert await client.get_schedule(declared_id) is not None
+    finally:
+        worker.shutdown()
+        await running
+        await client.delete_schedule(declared_id)
+        if dynamic_id is not None:
+            await client.delete_schedule(dynamic_id)
