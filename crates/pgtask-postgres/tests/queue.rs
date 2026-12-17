@@ -424,13 +424,14 @@ async fn invalid_task_and_lease_values_fail_before_mutating_storage() {
         store.renew_leases(&[], Duration::ZERO).await,
         Err(PostgresError::InvalidLeaseDuration)
     ));
-    assert!(
-        store
-            .renew_leases(&[], Duration::from_secs(1))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(matches!(
+        store.renew_leases_nonblocking(&[], Duration::ZERO).await,
+        Err(PostgresError::InvalidLeaseDuration)
+    ));
+    let duration = Duration::from_secs(1);
+    assert!(store.renew_leases(&[], duration).await.unwrap().is_empty());
+    let empty = store.renew_leases_nonblocking(&[], duration).await.unwrap();
+    assert!(empty.renewed.is_empty() && empty.busy.is_empty());
     assert!(matches!(
         store
             .sleep_for(

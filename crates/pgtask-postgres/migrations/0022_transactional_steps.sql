@@ -22,13 +22,16 @@ BEGIN
             USING ERRCODE = 'check_violation';
     END IF;
 
-    -- Fence the write against cancellation and lease recovery until the caller commits.
-    -- Take this lock only after the operation has finished.
-    SELECT handler_version INTO target_version
-    FROM pgtask.tasks
-    WHERE id = p_task_id AND state = 'running'
-        AND attempt = p_attempt AND lease_token = p_lease_token
-    FOR NO KEY UPDATE;
+    -- Every transition out of running updates the attempt in the same transaction.
+    -- Lock it through commit so a concurrent transition must wait or win the fence.
+    -- A heartbeat only updates tasks and can still renew its entire batch.
+    SELECT t.handler_version INTO target_version
+    FROM pgtask.tasks AS t
+    JOIN pgtask.attempts AS a ON a.task_id = t.id AND a.attempt = t.attempt
+    WHERE t.id = p_task_id AND t.state = 'running'
+        AND t.attempt = p_attempt AND t.lease_token = p_lease_token
+        AND a.state = 'running' AND a.lease_token = p_lease_token
+    FOR SHARE OF a;
     IF NOT FOUND THEN
         RETURN;
     END IF;

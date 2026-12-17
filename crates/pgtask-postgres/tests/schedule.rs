@@ -124,6 +124,11 @@ async fn interval_schedule_reconciles_materializes_and_supports_dynamic_crud() {
     let claimed = claim_after_materializing(&store, &config.task.queue_name, &task_name, 10).await;
     assert_eq!(claimed.len(), 1);
     assert!(claimed.iter().all(|task| task.priority == 7));
+    assert_eq!(claimed[0].scheduled_for, Some(created.next_run_at));
+    assert_eq!(
+        store.get_task(claimed[0].id).await.unwrap().unwrap().scheduled_for,
+        Some(created.next_run_at)
+    );
     assert!(store.get_schedule(created.config.id).await.unwrap().is_some());
     assert!(store.delete_schedule(created.config.id).await.unwrap());
     assert!(store.get_schedule(created.config.id).await.unwrap().is_none());

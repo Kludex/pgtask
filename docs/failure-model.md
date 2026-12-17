@@ -68,6 +68,13 @@ A worker only claims names and versions it registered. An unsupported task stays
 
 The claim and notification loops reconnect with bounded exponential backoff and jitter. In-memory handler work continues. Lease renewal failure eventually cancels affected handlers before their known lease deadline.
 
+### A task row is locked during renewal
+
+A slow cancellation can hold a task row lock across several renewal ticks. With
+[nonblocking batch renewal](sql-protocol.md#batch-lease-renewal), the worker can still renew the other tasks.
+It retries the busy lease on the next tick. If two thirds of the lease duration have passed since the last
+confirmation, the worker stops that handler. A confirmed loss stops the handler immediately.
+
 ### Connection loss during a transaction
 
 The client treats the transaction outcome as unknown. It reconnects and reads the authoritative task state before retrying a transition. Every mutation is idempotent for the same task, attempt, and lease token.

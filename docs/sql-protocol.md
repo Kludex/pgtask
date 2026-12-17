@@ -71,6 +71,21 @@ task's `concurrency_limit` and any queue limit configured via `pgtask.put_concur
 max_concurrent)`. Only `running` (leased) tasks count toward the limit; suspended, waiting, and terminal tasks release
 their slot and notify the queue's ready shard. Saturated keys are skipped so other tasks continue to be claimed.
 
+## Batch lease renewal
+
+Migration `0021` adds `pgtask.renew_leases_nonblocking`. It takes the same arrays of task IDs, attempts and lease tokens
+and the same duration in milliseconds as `pgtask.renew_leases`. Supply one lease per task ID. The same ownership checks apply to both functions.
+
+| Result for a task ID | Meaning |
+| --- | --- |
+| `renewed = true` | PostgreSQL extended the lease. |
+| `renewed = false` | The lease still matched the statement snapshot, but the task row was locked. Retry without advancing the local deadline. |
+| No row | The lease is lost. Stop the handler. |
+
+Workers check for the function on first use. On an older database they keep using the blocking
+`renew_leases` protocol until restart. Apply the migration before rolling out workers. Direct callers of
+`renew_leases` keep its existing behavior and return type.
+
 ## Lease-owned transitions
 
 `renew_leases`, `complete_task`, `complete_tasks`, `fail_task`, `fail_tasks`, `suspend_task`, `commit_checkpoint`, `try_commit_checkpoint`,
@@ -82,7 +97,7 @@ zero rows and cannot overwrite the worker that took over.
 
 ## Transactional checkpoints
 
-Migration `0020` adds `pgtask.try_commit_checkpoint` for worker connections. It takes the same arguments as
+Migration `0022` adds `pgtask.try_commit_checkpoint` for worker connections. It takes the same arguments as
 `commit_checkpoint` and applies the same 1 MiB step value limit. Use it when the operation writes to PostgreSQL
 in the same transaction as the checkpoint.
 
@@ -98,7 +113,7 @@ call `try_commit_checkpoint`. The result tells the caller what to do even when t
 The conflict result assumes `READ COMMITTED` isolation. At `REPEATABLE READ` or `SERIALIZABLE`, a concurrent
 winner can cause SQLSTATE `40001`. Retry the whole transaction with a fresh snapshot.
 
-Apply migrations through `0021` so the function locks the running attempt through commit. This lets the worker
+The function locks the running attempt through commit. This lets the worker
 renew leases while the transaction is open. End the transaction promptly because cancellation, lease recovery
 and other transitions that end the attempt can wait on that lock. A successful insert queues a notification on
 the checkpoint shard in that transaction.

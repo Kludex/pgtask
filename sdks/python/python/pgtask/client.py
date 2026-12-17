@@ -5,7 +5,7 @@ import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 from opentelemetry.context import attach, detach
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 JSONValue: TypeAlias = None | bool | int | float | str | list["JSONValue"] | dict[str, "JSONValue"]
 TaskState: TypeAlias = Literal["pending", "running", "waiting", "succeeded", "failed", "cancelled"]
+MisfirePolicy: TypeAlias = Literal["skip", "latest", "catch_up"]
 PayloadT = TypeVar("PayloadT")
 ResultT = TypeVar("ResultT")
 StepT = TypeVar("StepT")
@@ -62,13 +63,27 @@ class EnqueueRequest(Generic[ResultT]):
     concurrency_limit: int | None = None
 
 
+def _parse_datetime(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _interval_milliseconds(interval: timedelta) -> int:
+    total_microseconds = (interval.days * 86_400 + interval.seconds) * 1_000_000 + interval.microseconds
+    if total_microseconds <= 0:
+        raise ValueError("interval must be greater than zero")
+    if total_microseconds % 1_000 != 0:
+        raise ValueError("interval must use whole-millisecond precision")
+    return total_microseconds // 1_000
+
+
 def _headers_with_context(headers: dict[str, JSONValue]) -> dict[str, JSONValue]:
     headers = dict(headers)
     inject(cast(dict[str, str], headers))
     return headers
 
 
-def _request_value(request: EnqueueRequest[Any]) -> dict[str, Any]:
+def _request_value(request: EnqueueRequest[Any], *, inject_context: bool = True) -> dict[str, Any]:
+    headers = _headers_with_context(request.headers) if inject_context else dict(request.headers)
     return {
         "task_name": request.task_name,
         "payload": request.payload,
@@ -78,10 +93,92 @@ def _request_value(request: EnqueueRequest[Any]) -> dict[str, Any]:
         "priority": request.priority,
         "max_attempts": request.max_attempts,
         "idempotency_key": request.idempotency_key,
-        "headers": _headers_with_context(request.headers),
+        "headers": headers,
         "concurrency_key": request.concurrency_key,
         "concurrency_limit": request.concurrency_limit,
     }
+
+
+@dataclass(frozen=True)
+class ScheduleConfig:
+    name: str
+    task: EnqueueRequest[Any]
+    cron: str | None = None
+    interval: timedelta | None = None
+    misfire_policy: MisfirePolicy = "latest"
+    catch_up_limit: int | None = None
+    start_at: datetime | None = None
+    id: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.cron is None) == (self.interval is None):
+            raise ValueError("specify exactly one of cron or interval")
+        if self.interval is not None:
+            _interval_milliseconds(self.interval)
+        if self.misfire_policy not in ("skip", "latest", "catch_up"):
+            raise ValueError(f"unknown misfire_policy {self.misfire_policy!r}")
+        if self.misfire_policy == "catch_up":
+            if self.catch_up_limit is None or not 1 <= self.catch_up_limit <= 65535:
+                raise ValueError("catch_up_limit must be between 1 and 65535 when misfire_policy is 'catch_up'")
+        elif self.catch_up_limit is not None:
+            raise ValueError("catch_up_limit is only valid when misfire_policy is 'catch_up'")
+
+
+def _schedule_config_value(config: ScheduleConfig) -> dict[str, Any]:
+    return {
+        "id": config.id,
+        "name": config.name,
+        "cron": config.cron,
+        "interval_milliseconds": _interval_milliseconds(config.interval) if config.interval is not None else None,
+        "misfire_policy": config.misfire_policy,
+        "catch_up_limit": config.catch_up_limit,
+        "task": _request_value(config.task, inject_context=False),
+        "start_at": config.start_at.isoformat() if config.start_at is not None else None,
+    }
+
+
+@dataclass(frozen=True)
+class Schedule:
+    id: str
+    name: str
+    task: EnqueueRequest[JSONValue]
+    cron: str | None
+    interval: timedelta | None
+    misfire_policy: MisfirePolicy
+    catch_up_limit: int | None
+    next_run_at: datetime
+    paused_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_native(cls, value: dict[str, Any]) -> Schedule:
+        task_value = value["task"]
+        paused_at = value["paused_at"]
+        interval_milliseconds = value["interval_milliseconds"]
+        return cls(
+            id=str(value["id"]),
+            name=str(value["name"]),
+            task=EnqueueRequest(
+                task_name=str(task_value["task_name"]),
+                payload=cast(JSONValue, task_value["payload"]),
+                queue_name=str(task_value["queue_name"]),
+                handler_version=int(task_value["handler_version"]),
+                priority=int(task_value["priority"]),
+                max_attempts=int(task_value["max_attempts"]),
+                headers=cast(dict[str, JSONValue], task_value["headers"]),
+            ),
+            cron=str(value["cron"]) if value["cron"] is not None else None,
+            interval=(
+                timedelta(milliseconds=int(interval_milliseconds)) if interval_milliseconds is not None else None
+            ),
+            misfire_policy=cast(MisfirePolicy, value["misfire_policy"]),
+            catch_up_limit=int(value["catch_up_limit"]) if value["catch_up_limit"] is not None else None,
+            next_run_at=_parse_datetime(value["next_run_at"]),
+            paused_at=_parse_datetime(paused_at) if paused_at is not None else None,
+            created_at=_parse_datetime(value["created_at"]),
+            updated_at=_parse_datetime(value["updated_at"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -160,9 +257,7 @@ class TaskResult(Generic[ResultT]):
             state=cast(TaskState, value["state"]),
             result=cast(ResultT | None, value["result"]),
             error=value["error"],
-            completed_at=datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-            if completed_at is not None
-            else None,
+            completed_at=_parse_datetime(completed_at) if completed_at is not None else None,
         )
 
 
@@ -193,15 +288,13 @@ class TaskUpdate(Generic[ResultT]):
                     step_name=str(checkpoint["step_name"]),
                     occurrence=int(checkpoint["occurrence"]),
                     value=cast(JSONValue, checkpoint["value"]),
-                    created_at=datetime.fromisoformat(checkpoint["created_at"].replace("Z", "+00:00")),
+                    created_at=_parse_datetime(checkpoint["created_at"]),
                 )
                 for checkpoint in value["checkpoints"]
             ],
             result=cast(ResultT | None, value["result"]),
             error=value["error"],
-            completed_at=datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-            if completed_at is not None
-            else None,
+            completed_at=_parse_datetime(completed_at) if completed_at is not None else None,
         )
 
 
@@ -227,6 +320,7 @@ class Task:
     _context: _native.TaskContext = field(repr=False, compare=False)
     concurrency_key: str | None = None
     concurrency_limit: int | None = None
+    scheduled_for: datetime | None = None
 
     @classmethod
     def from_native(cls, value: dict[str, Any], context: _native.TaskContext) -> Task:
@@ -242,10 +336,11 @@ class Task:
             attempt=int(value["attempt"]),
             failed_attempts=int(value["failed_attempts"]),
             max_attempts=int(value["max_attempts"]),
-            run_at=datetime.fromisoformat(value["run_at"].replace("Z", "+00:00")),
-            created_at=datetime.fromisoformat(value["created_at"].replace("Z", "+00:00")),
+            run_at=_parse_datetime(value["run_at"]),
+            created_at=_parse_datetime(value["created_at"]),
             concurrency_key=str(value["concurrency_key"]) if value.get("concurrency_key") is not None else None,
             concurrency_limit=int(value["concurrency_limit"]) if value.get("concurrency_limit") is not None else None,
+            scheduled_for=_parse_datetime(value["scheduled_for"]) if value.get("scheduled_for") is not None else None,
             _context=context,
         )
 
@@ -450,10 +545,30 @@ class Client:
     async def delete_concurrency_limit(self, queue_name: str, concurrency_key: str) -> bool:
         return await self._native.delete_concurrency_limit(queue_name, concurrency_key)
 
+    async def put_schedule(self, config: ScheduleConfig) -> Schedule:
+        return Schedule.from_native(await self._native.put_schedule(_schedule_config_value(config)))
+
+    async def get_schedule(self, schedule_id: str) -> Schedule | None:
+        schedule = await self._native.get_schedule(schedule_id)
+        return Schedule.from_native(schedule) if schedule is not None else None
+
+    async def pause_schedule(self, schedule_id: str) -> Schedule | None:
+        schedule = await self._native.set_schedule_paused(schedule_id, True)
+        return Schedule.from_native(schedule) if schedule is not None else None
+
+    async def resume_schedule(self, schedule_id: str) -> Schedule | None:
+        schedule = await self._native.set_schedule_paused(schedule_id, False)
+        return Schedule.from_native(schedule) if schedule is not None else None
+
+    async def delete_schedule(self, schedule_id: str) -> bool:
+        return await self._native.delete_schedule(schedule_id)
+
     @staticmethod
     async def enqueue_on(connection: TransactionConnection, request: EnqueueRequest[Any]) -> tuple[str, bool]:
         from psycopg.types.json import Jsonb
 
+        if not 1 <= request.max_attempts <= 65535:
+            raise ValueError("max_attempts must be between 1 and 65535")
         if request.concurrency_limit is not None and request.concurrency_key is None:
             raise ValueError("concurrency_limit requires concurrency_key")
         if request.concurrency_key is not None:
@@ -508,6 +623,8 @@ class Client:
 
         has_keyed = any(request.concurrency_key is not None for request in requests)
         for request in requests:
+            if not 1 <= request.max_attempts <= 65535:
+                raise ValueError("max_attempts must be between 1 and 65535")
             if request.concurrency_limit is not None and request.concurrency_key is None:
                 raise ValueError("concurrency_limit requires concurrency_key")
         function = "pgtask.enqueue_many_keyed" if has_keyed else "pgtask.enqueue_many"
@@ -544,6 +661,7 @@ class Worker:
         retention_batch_size: int = 100,
         retention_interval: float = 60.0,
         shutdown_grace: float = 30.0,
+        declared_schedules: Sequence[ScheduleConfig] = (),
     ) -> None:
         """Run handlers from one or more registries.
 
@@ -558,6 +676,14 @@ class Worker:
         queue_names = [entry.queue_name for entry in registries]
         if len(set(queue_names)) != len(queue_names):
             raise ValueError("registries must target distinct queues")
+        definitions = [definition for entry in registries for definition in entry.definitions]
+        registered_keys = {(entry.queue_name, entry.name, entry.handler_version) for entry in definitions}
+        for schedule in declared_schedules:
+            key = (schedule.task.queue_name, schedule.task.task_name, schedule.task.handler_version)
+            if key not in registered_keys:
+                raise ValueError(
+                    f"declared schedule {schedule.name!r} targets another queue or an unregistered handler"
+                )
         self._native = _native.Worker(
             database_url,
             queue_names,
@@ -573,9 +699,9 @@ class Worker:
                 "retention_batch_size": retention_batch_size,
                 "retention_interval": retention_interval,
                 "shutdown_grace": shutdown_grace,
+                "declared_schedules": [_schedule_config_value(schedule) for schedule in declared_schedules],
             },
         )
-        definitions = [definition for entry in registries for definition in entry.definitions]
         for definition in definitions:
 
             async def adapter(
