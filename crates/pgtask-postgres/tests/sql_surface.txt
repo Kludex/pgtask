@@ -154,6 +154,9 @@ function release_tasks(p_task_ids uuid[], p_attempts integer[], p_lease_tokens u
 function renew_leases(p_task_ids uuid[], p_attempts integer[], p_lease_tokens uuid[], p_lease_milliseconds bigint) -> SETOF uuid VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
 
+function renew_leases_nonblocking(p_task_ids uuid[], p_attempts integer[], p_lease_tokens uuid[], p_lease_milliseconds bigint) -> TABLE(task_id uuid, renewed boolean) VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
+  grants: pgtask_surface_worker=X/{owner}, {owner}=X/{owner}
+
 function resolve_task_result() -> trigger VOLATILE SECURITY DEFINER SET search_path=pg_catalog, pgtask
   grants: {owner}=X/{owner}
 

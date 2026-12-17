@@ -14,7 +14,7 @@ use futures::FutureExt;
 use pgtask_core::{
     HandlerVersion, LeaseRenewal, QueueName, RetryPolicy, ScheduleConfig, Task, TaskId, TaskName, TaskState, WorkerId,
 };
-use pgtask_postgres::{PostgresError, ReadyListener, Store, TaskCompletion, TaskFailure};
+use pgtask_postgres::{LeaseRenewals, PostgresError, ReadyListener, Store, TaskCompletion, TaskFailure};
 use serde_json::json;
 use thiserror::Error;
 use tokio::{
@@ -397,13 +397,13 @@ impl Worker {
             .await?;
         self.health.set_database(true);
         self.health.set_admission(true);
-        let renewer = renew_leases(
+        let renewer = Box::pin(renew_leases(
             self.store.clone(),
             Arc::clone(&active_leases),
             self.health.clone(),
             self.config.lease_duration,
             runtime_shutdown.clone(),
-        );
+        ));
         let recovery = recover_expired_leases(self.store.clone(), &self.config, runtime_shutdown.clone());
         let listener = listen_for_ready(
             self.store.clone(),
@@ -1099,20 +1099,20 @@ async fn renew_leases(
                     health.set_active_leases(false);
                     continue;
                 }
-                match store.renew_leases(
+                match store.renew_leases_nonblocking(
                     &leases.iter().map(|lease| lease.renewal).collect::<Vec<_>>(),
                     lease_duration,
                 ).await {
-                    Ok(renewed) => {
+                    Ok(batch) => {
                         health.set_database(true);
-                        health.record_lease_renewal(renewed.len() == leases.len());
-                        update_renewed_leases(&active, &leases, &renewed).await;
+                        health.record_lease_renewal(batch.renewed.len() == leases.len());
+                        update_renewed_leases(&active, &leases, Some(&batch), lease_duration).await;
                     }
                     Err(error) => {
                         health.set_database(false);
                         health.record_lease_renewal(false);
                         warn!(%error, "could not renew active task leases");
-                        cancel_uncertain_leases(&active, &leases, lease_duration).await;
+                        update_renewed_leases(&active, &leases, None, lease_duration).await;
                     }
                 }
             }
@@ -1153,32 +1153,31 @@ async fn recover_expired_leases(store: Store, config: &WorkerConfig, shutdown: C
     }
 }
 
-async fn update_renewed_leases(active: &ActiveLeases, leases: &[ActiveLease], renewed: &[TaskId]) {
+async fn update_renewed_leases(
+    active: &ActiveLeases,
+    leases: &[ActiveLease],
+    results: Option<&LeaseRenewals>,
+    lease_duration: Duration,
+) {
     let now = Instant::now();
     let mut active = active.lock().await;
     for lease in leases {
-        let was_renewed = renewed.contains(&lease.renewal.task_id);
-        pgtask_otel::record_renewed(lease.queue_name.as_str(), lease.task_name.as_str(), was_renewed);
-        if let Some(current) = active.get_mut(&lease.renewal.task_id)
-            && current.renewal == lease.renewal
-        {
-            if was_renewed {
+        let id = lease.renewal.task_id;
+        let Some(current) = active.get_mut(&id).filter(|current| current.renewal == lease.renewal) else {
+            continue;
+        };
+        if let Some(results) = results {
+            let renewed = results.renewed.contains(&id);
+            pgtask_otel::record_renewed(lease.queue_name.as_str(), lease.task_name.as_str(), renewed);
+            if renewed {
                 current.last_renewed = now;
-            } else {
-                current.lost.cancel();
-                pgtask_otel::record_lease_lost(lease.queue_name.as_str(), lease.task_name.as_str());
+                continue;
             }
         }
-    }
-}
-
-async fn cancel_uncertain_leases(active: &ActiveLeases, leases: &[ActiveLease], lease_duration: Duration) {
-    let mut active = active.lock().await;
-    for lease in leases {
-        if lease.last_renewed.elapsed() >= lease_duration * 2 / 3
-            && let Some(current) = active.get_mut(&lease.renewal.task_id)
-            && current.renewal == lease.renewal
-        {
+        // A locked row leaves just this lease as uncertain as a failed renewal query.
+        // Retry it on the next tick, but never extend the last confirmed deadline.
+        let uncertain = results.is_none_or(|batch| batch.busy.contains(&id));
+        if !uncertain || now.duration_since(current.last_renewed) >= lease_duration * 2 / 3 {
             current.lost.cancel();
             pgtask_otel::record_lease_lost(lease.queue_name.as_str(), lease.task_name.as_str());
         }

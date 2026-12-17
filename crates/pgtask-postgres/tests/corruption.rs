@@ -148,6 +148,44 @@ async fn negotiates_the_storage_protocol_before_and_after_migrating() {
 }
 
 #[tokio::test]
+async fn renews_leases_on_databases_without_nonblocking_renewal() {
+    let Some(database_url) = database_url() else { return };
+    let (store, maintenance, database_name) = isolated_store(&database_url).await;
+    sqlx::query("DROP FUNCTION pgtask.renew_leases_nonblocking(uuid[], integer[], uuid[], bigint)")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let request = EnqueueRequest::new(TaskName::new("legacy-renewal").unwrap(), json!({}));
+    store.enqueue(&request).await.unwrap();
+    let task = store
+        .claim(
+            &request.queue_name,
+            pgtask_core::WorkerId::new(),
+            &[(request.task_name, request.handler_version)],
+            1,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let lease = pgtask_core::LeaseRenewal {
+        task_id: task.id,
+        attempt: task.attempt,
+        lease_token: task.lease_token.unwrap(),
+    };
+    let batch = store
+        .renew_leases_nonblocking(&[lease], Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!(batch.renewed, [task.id].into());
+    assert!(batch.busy.is_empty());
+    assert!(store.get_task(task.id).await.unwrap().unwrap().lease_expires_at > task.lease_expires_at);
+    drop_isolated_store(store, &maintenance, &database_name).await;
+}
+
+#[tokio::test]
 async fn rejects_corrupted_storage_protocol_ranges() {
     let Some(database_url) = database_url() else {
         return;
