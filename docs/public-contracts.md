@@ -62,10 +62,12 @@ async def run(database_url: str) -> None:
 ```
 
 The supported imports are `BatchTransactionConnection`, `Checkpoint`, `Client`, `EnqueueRequest`, `ExponentialBackoff`,
-`JSONValue`, `NonRetryableError`, `Task`, `TaskDefinition`, `TaskHandle`, `TaskHandler`, `TaskRegistry`, `TaskResult`,
-`TaskState`, `TaskSuspended`, `TaskUpdate`, `TransactionConnection`, `Worker`, and `get_current_task`.
+`JSONValue`, `MisfirePolicy`, `NonRetryableError`, `Schedule`, `ScheduleConfig`, `Task`, `TaskDefinition`, `TaskHandle`,
+`TaskHandler`, `TaskRegistry`, `TaskResult`, `TaskState`, `TaskSuspended`, `TaskUpdate`, `TransactionConnection`,
+`Worker`, and `get_current_task`.
 `pgtask._native` is private. `Client.enqueue_many()` and `Client.enqueue_many_on()` preserve request order and commit a
-batch atomically.
+batch atomically. [`Task.step_on(connection, name, operation, occurrence=0)`](sdk/python.md#checkpoint-a-database-write)
+records a step in an open Psycopg transaction. The caller commits the checkpoint and application writes together.
 
 Task registration is explicit. A registry owns one queue. A definition owns the stable task name, handler version, payload type, result type, and retry policy. There is no global discovery or ARQ compatibility API.
 

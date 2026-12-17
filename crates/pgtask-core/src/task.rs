@@ -183,6 +183,8 @@ pub struct Task {
     pub priority: i16,
     #[serde(with = "crate::timestamp")]
     pub run_at: OffsetDateTime,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub scheduled_for: Option<OffsetDateTime>,
     pub attempt: u16,
     pub failed_attempts: u16,
     pub max_attempts: u16,

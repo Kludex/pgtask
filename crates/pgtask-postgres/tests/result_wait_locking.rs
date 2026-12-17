@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use pgtask_core::{EnqueueRequest, HandlerVersion, QueueName, StepName, Task, TaskName, TaskState, WorkerId};
+use pgtask_core::{
+    EnqueueRequest, HandlerVersion, LeaseRenewal, QueueName, StepName, Task, TaskName, TaskState, WorkerId,
+};
 use pgtask_postgres::{SpawnRequest, Store};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -101,6 +103,76 @@ async fn complete_child(connection: &mut PgConnection, child: &Task) {
         .await
         .unwrap();
     assert!(completed);
+}
+
+async fn checkpoint(connection: &mut PgConnection, task: &Task) -> Option<bool> {
+    sqlx::query_scalar("SELECT created FROM pgtask.try_commit_checkpoint($1, $2, $3, 'save', 0, 'null')")
+        .bind(task.id.as_uuid())
+        .bind(i32::from(task.attempt))
+        .bind(task.lease_token.unwrap().as_uuid())
+        .fetch_optional(connection)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn transactional_checkpoint_allows_batch_renewal_but_fences_cancellation() {
+    let Some(store) = connect().await else { return };
+    let tasks = family(&store, 2).await;
+    let mut writer = store.pool().begin().await.unwrap();
+    let holder = backend_pid(&mut writer).await;
+    assert_eq!(checkpoint(&mut writer, &tasks[0]).await, Some(true));
+
+    let leases: Vec<_> = tasks
+        .iter()
+        .map(|task| LeaseRenewal {
+            task_id: task.id,
+            attempt: task.attempt,
+            lease_token: task.lease_token.unwrap(),
+        })
+        .collect();
+    let renewed = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.renew_leases(&leases, Duration::from_mins(1)),
+    )
+    .await
+    .expect("the open step must not block lease renewal")
+    .unwrap();
+    assert!(tasks.iter().all(|task| renewed.contains(&task.id)));
+
+    let mut cancellation = store.pool().acquire().await.unwrap();
+    let waiter = backend_pid(&mut cancellation).await;
+    let id = tasks[0].id;
+    let cancelling = tokio::spawn(async move {
+        sqlx::query("SELECT * FROM pgtask.cancel_task($1)")
+            .bind(id.as_uuid())
+            .fetch_one(&mut *cancellation)
+            .await
+            .unwrap();
+    });
+    await_blocked(&store, waiter, holder).await;
+    writer.commit().await.unwrap();
+    cancelling.await.unwrap();
+    assert_eq!(store.get_task(id).await.unwrap().unwrap().state, TaskState::Cancelled);
+    assert_eq!(store.task_checkpoints(id).await.unwrap().len(), 2); // spawn and save
+}
+
+#[tokio::test]
+async fn transactional_checkpoint_rechecks_an_attempt_that_ended_while_blocked() {
+    let Some(store) = connect().await else { return };
+    let task = family(&store, 1).await.pop().unwrap();
+    let mut completion = store.pool().begin().await.unwrap();
+    let holder = backend_pid(&mut completion).await;
+    complete_child(&mut completion, &task).await;
+
+    let mut writer = store.pool().acquire().await.unwrap();
+    let waiter = backend_pid(&mut writer).await;
+    let id = task.id;
+    let writing = tokio::spawn(async move { checkpoint(&mut writer, &task).await });
+    await_blocked(&store, waiter, holder).await;
+    completion.commit().await.unwrap();
+    assert_eq!(writing.await.unwrap(), None);
+    assert!(store.task_checkpoints(id).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -216,4 +288,48 @@ async fn renewal_locks_ancestors_before_descendants() {
         assert!(renewed.contains(&tasks[2].id.as_uuid()));
         assert!(!renewed.contains(&tasks[0].id.as_uuid()));
     }
+}
+
+#[tokio::test]
+async fn nonblocking_renewal_distinguishes_a_busy_lease_from_a_lost_one() {
+    let Some(store) = connect().await else { return };
+    let tasks = family(&store, 2).await;
+    let leases: Vec<_> = tasks
+        .iter()
+        .map(|task| pgtask_core::LeaseRenewal {
+            task_id: task.id,
+            attempt: task.attempt,
+            lease_token: task.lease_token.unwrap(),
+        })
+        .collect();
+    let duration = Duration::from_mins(2);
+    let mut completion = store.pool().begin().await.unwrap();
+    complete_child(&mut completion, &tasks[1]).await;
+    let batch = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.renew_leases_nonblocking(&leases, duration),
+    )
+    .await
+    .expect("renewal must finish before the child transaction ends")
+    .unwrap();
+    assert_eq!(batch.renewed, [tasks[0].id].into());
+    assert_eq!(batch.busy, [tasks[1].id].into());
+    let child = store.get_task(tasks[1].id).await.unwrap().unwrap();
+    assert_eq!(child.lease_expires_at, tasks[1].lease_expires_at);
+
+    // A stale token is a loss even if the current lease is locked.
+    let mut stale = leases[1];
+    stale.lease_token = leases[0].lease_token;
+    let batch = store.renew_leases_nonblocking(&[stale], duration).await.unwrap();
+    assert!(batch.busy.is_empty() && batch.renewed.is_empty());
+
+    completion.rollback().await.unwrap();
+    let batch = store.renew_leases_nonblocking(&leases, duration).await.unwrap();
+    assert_eq!(batch.renewed, [tasks[0].id, tasks[1].id].into());
+    assert!(batch.busy.is_empty());
+
+    assert!(store.cancel(tasks[1].id).await.unwrap());
+    let batch = store.renew_leases_nonblocking(&leases, duration).await.unwrap();
+    assert_eq!(batch.renewed, [tasks[0].id].into());
+    assert!(batch.busy.is_empty());
 }

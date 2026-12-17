@@ -1,8 +1,8 @@
 use std::{str::FromStr, time::Duration};
 
 use pgtask_core::{
-    ConcurrencyKey, EnqueueRequest, LeaseToken, QueueName, STORAGE_PROTOCOL_RANGE, ScheduleConfig, ScheduleDefinition,
-    ScheduleName, SignalName, StepName, TaskId, TaskName,
+    ConcurrencyKey, EnqueueRequest, HandlerVersion, LeaseToken, QueueName, STORAGE_PROTOCOL_RANGE, ScheduleConfig,
+    ScheduleDefinition, ScheduleName, SignalName, StepName, TaskId, TaskName, WorkerId,
 };
 use pgtask_postgres::{PostgresError, ResultWaitRequest, SignalWaitRequest, Store};
 use serde_json::json;
@@ -144,6 +144,44 @@ async fn negotiates_the_storage_protocol_before_and_after_migrating() {
         Some(database_protocol)
     );
 
+    drop_isolated_store(store, &maintenance, &database_name).await;
+}
+
+#[tokio::test]
+async fn renews_leases_on_databases_without_nonblocking_renewal() {
+    let Some(database_url) = database_url() else { return };
+    let (store, maintenance, database_name) = isolated_store(&database_url).await;
+    sqlx::query("DROP FUNCTION pgtask.renew_leases_nonblocking(uuid[], integer[], uuid[], bigint)")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let request = EnqueueRequest::new(TaskName::new("legacy-renewal").unwrap(), json!({}));
+    store.enqueue(&request).await.unwrap();
+    let task = store
+        .claim(
+            &request.queue_name,
+            pgtask_core::WorkerId::new(),
+            &[(request.task_name, request.handler_version)],
+            1,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let lease = pgtask_core::LeaseRenewal {
+        task_id: task.id,
+        attempt: task.attempt,
+        lease_token: task.lease_token.unwrap(),
+    };
+    let batch = store
+        .renew_leases_nonblocking(&[lease], Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!(batch.renewed, [task.id].into());
+    assert!(batch.busy.is_empty());
+    assert!(store.get_task(task.id).await.unwrap().unwrap().lease_expires_at > task.lease_expires_at);
     drop_isolated_store(store, &maintenance, &database_name).await;
 }
 
@@ -388,6 +426,153 @@ async fn rejects_corrupted_concurrency_limits_and_closed_pool_queries() {
     assert!(closed_store.delete_concurrency_limit(&queue, &key).await.is_err());
     assert!(closed_store.get_concurrency_limit(&queue, &key).await.is_err());
     assert!(closed_store.list_concurrency_limits(&queue).await.is_err());
+
+    drop_isolated_store(store, &maintenance, &database_name).await;
+}
+
+#[tokio::test]
+async fn rejects_max_attempts_above_u16() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let (store, maintenance, database_name) = isolated_store(&database_url).await;
+
+    let queue_name = QueueName::new("max-attempts-bound").unwrap();
+    let task_name = TaskName::new("max-attempts-task").unwrap();
+
+    for invalid in [0_i32, 65_536_i32, i32::MAX] {
+        assert!(
+            sqlx::query(
+                "SELECT * FROM pgtask.enqueue($1, '{}'::jsonb, $2, 1, NULL, 0::smallint, $3, NULL, '{}'::jsonb)"
+            )
+            .bind(task_name.as_str())
+            .bind(queue_name.as_str())
+            .bind(invalid)
+            .execute(store.pool())
+            .await
+            .is_err()
+        );
+        assert!(
+            sqlx::query(
+                "SELECT * FROM pgtask.enqueue($1, '{}'::jsonb, $2, 1, NULL, 0::smallint, $3, NULL, '{}'::jsonb, 'key', 1)"
+            )
+            .bind(task_name.as_str())
+            .bind(queue_name.as_str())
+            .bind(invalid)
+            .execute(store.pool())
+            .await
+            .is_err()
+        );
+        assert!(
+            sqlx::query("SELECT * FROM pgtask.enqueue_many($1)")
+                .bind(json!([{
+                    "task_name": task_name.as_str(),
+                    "payload": {},
+                    "queue_name": queue_name.as_str(),
+                    "max_attempts": invalid
+                }]))
+                .execute(store.pool())
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query(
+                "SELECT * FROM pgtask.put_schedule(\
+                    gen_random_uuid(), $1, 'interval', 10000, NULL, 'latest', NULL, \
+                    $2, $3, 1, '{}'::jsonb, '{}'::jsonb, 0::smallint, $4, \
+                    statement_timestamp() + interval '1 hour'\
+                )"
+            )
+            .bind(format!("schedule-invalid-{invalid}"))
+            .bind(queue_name.as_str())
+            .bind(task_name.as_str())
+            .bind(invalid)
+            .execute(store.pool())
+            .await
+            .is_err()
+        );
+    }
+
+    let mut boundary_request = EnqueueRequest::new(task_name, json!({}));
+    boundary_request.queue_name = queue_name;
+    boundary_request.max_attempts = u16::MAX;
+    let boundary_id = store.enqueue(&boundary_request).await.unwrap().task_id;
+    let schedule = store
+        .put_schedule(&ScheduleConfig::new(
+            ScheduleName::new("schedule-boundary").unwrap(),
+            ScheduleDefinition::interval(Duration::from_mins(1)).unwrap(),
+            boundary_request,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(schedule.config.task.max_attempts, u16::MAX);
+
+    assert!(
+        sqlx::query("UPDATE pgtask.tasks SET max_attempts = 65536 WHERE id = $1")
+            .bind(boundary_id.as_uuid())
+            .execute(store.pool())
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE pgtask.schedules SET max_attempts = 65536 WHERE id = $1")
+            .bind(schedule.config.id.as_uuid())
+            .execute(store.pool())
+            .await
+            .is_err()
+    );
+
+    drop_isolated_store(store, &maintenance, &database_name).await;
+}
+
+#[tokio::test]
+async fn claim_skips_undecodable_rows_without_dropping_the_batch() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let (store, maintenance, database_name) = isolated_store(&database_url).await;
+
+    let queue_name = QueueName::new("claim-skip-bad").unwrap();
+    let task_name = TaskName::new("claim-skip-task").unwrap();
+
+    let mut bad_request = EnqueueRequest::new(task_name.clone(), json!({"which": "bad"}));
+    bad_request.queue_name = queue_name.clone();
+    bad_request.priority = 10;
+    let bad_id = store.enqueue(&bad_request).await.unwrap().task_id;
+
+    let mut first_good = EnqueueRequest::new(task_name.clone(), json!({"which": "good-1"}));
+    first_good.queue_name = queue_name.clone();
+    let first_good_id = store.enqueue(&first_good).await.unwrap().task_id;
+
+    let mut second_good = EnqueueRequest::new(task_name.clone(), json!({"which": "good-2"}));
+    second_good.queue_name = queue_name.clone();
+    let second_good_id = store.enqueue(&second_good).await.unwrap().task_id;
+
+    sqlx::query("ALTER TABLE pgtask.tasks DROP CONSTRAINT tasks_max_attempts_check")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pgtask.tasks SET max_attempts = 65536 WHERE id = $1")
+        .bind(bad_id.as_uuid())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let claimed = store
+        .claim(
+            &queue_name,
+            WorkerId::new(),
+            &[(task_name, HandlerVersion::default())],
+            10,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    let claimed_ids: Vec<TaskId> = claimed.iter().map(|task| task.id).collect();
+    assert_eq!(claimed_ids.len(), 2);
+    assert!(claimed_ids.contains(&first_good_id));
+    assert!(claimed_ids.contains(&second_good_id));
+    assert!(!claimed_ids.contains(&bad_id));
 
     drop_isolated_store(store, &maintenance, &database_name).await;
 }

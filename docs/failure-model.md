@@ -31,6 +31,7 @@ A stale handler receives a lease-lost result and must stop. Fencing prevents sta
 | Cancel pending | Task remains pending | Task is cancelled | Normal claim or no action |
 | Request running cancellation | Handler keeps running | Cancellation is visible | Heartbeat cancels the handler |
 | Write checkpoint | Step remains absent | Step result is durable | Step runs again or is replayed |
+| [Transactional step](sdk/python.md#checkpoint-a-database-write) | Both the application write and checkpoint roll back | Both are durable | Retry the operation or replay its committed result |
 | Sleep | Task remains running | Task is pending at wake time | Lease expiry or later claim |
 | Register signal wait | Task remains running | Task is waiting | Lease expiry or signal delivery |
 | Register child-result wait | Task remains running | Parent is waiting for its direct child | Child completion or database timeout |
@@ -66,6 +67,13 @@ A worker only claims names and versions it registered. An unsupported task stays
 ### Connection loss while idle
 
 The claim and notification loops reconnect with bounded exponential backoff and jitter. In-memory handler work continues. Lease renewal failure eventually cancels affected handlers before their known lease deadline.
+
+### A task row is locked during renewal
+
+A slow cancellation can hold a task row lock across several renewal ticks. With
+[nonblocking batch renewal](sql-protocol.md#batch-lease-renewal), the worker can still renew the other tasks.
+It retries the busy lease on the next tick. If two thirds of the lease duration have passed since the last
+confirmation, the worker stops that handler. A confirmed loss stops the handler immediately.
 
 ### Connection loss during a transaction
 

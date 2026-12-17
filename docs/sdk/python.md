@@ -298,6 +298,52 @@ Each resume is a new claim, so `task.attempt` counts suspensions as well as retr
 
 Keep names and occurrences stable. Code outside a completed `step` can run again. Use `handler_version` when a deployment changes the order or meaning of durable operations.
 
+## Checkpoint a database write
+
+Use `task.step_on` when retrying a database write would apply it twice. Here the counter increment and its
+checkpoint commit together. A retry after commit returns the saved count without incrementing it again.
+
+```python
+import os
+
+from psycopg import AsyncConnection
+
+from pgtask import Task
+
+
+async def count_download(task: Task, report_id: str) -> int:
+    async with await AsyncConnection.connect(os.environ["PGTASK_DATABASE_URL"]) as connection:
+        async def increment() -> int:
+            cursor = await connection.execute(
+                "UPDATE reports SET downloads = downloads + 1 WHERE id = %s RETURNING downloads",
+                (report_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise LookupError(report_id)
+            return row[0]
+
+        async with connection.transaction():
+            return await task.step_on(connection, "count-download", increment)
+```
+
+Apply migration `0022` first. Use an open Psycopg transaction on the worker's database with the worker grants
+and permission to write the application data. Put all the writes to protect inside the callback on that connection.
+Only the JSON result goes into the checkpoint. It uses the same JSON conversion, 1 MiB limit and `occurrence`
+rules as `step`, regardless of the connection's custom JSON adapters.
+
+`step_on` uses a savepoint to roll back the callback's writes if the operation fails, the lease is lost, or
+another call wins the same checkpoint. The caller owns the outer transaction. Rolling that back also discards
+a newly written checkpoint, so the operation can run again.
+
+At PostgreSQL's default `READ COMMITTED` isolation level, a lost race returns the winner's value. At
+`REPEATABLE READ` or `SERIALIZABLE`, the winner may be outside your transaction's snapshot. If Psycopg raises
+`SerializationFailure`, retry the entire outer transaction so it can see the committed checkpoint.
+
+Commit promptly. The checkpoint locks the running attempt until the transaction ends. Lease renewal can continue,
+but cancellation and recovery may have to wait. Keep other durable calls and network requests outside the
+transaction. PostgreSQL cannot roll back external effects such as an HTTP request.
+
 ## Reach the task from anywhere below the handler
 
 Your handler receives the `Task` as an argument, which is all you need when you control every frame. When a
@@ -321,6 +367,71 @@ It returns `None` outside a handler, so library code can fall back instead of fa
 
 The task is stored in a `ContextVar` that the worker sets around each invocation, so two handlers running
 under `concurrency > 1` each see their own task, and a `step` operation sees the task that started it.
+
+## Schedule recurring tasks
+
+You declare recurring schedules on a `Worker` so they reconcile on startup, or manage them dynamically through `Client`:
+
+```python
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import timedelta
+
+from pgtask import Client, ScheduleConfig, Task, TaskRegistry, Worker
+
+tasks = TaskRegistry(queue_name="reports")
+
+
+@tasks.task("reports.rollup")
+async def rollup(task: Task, payload: dict[str, str]) -> dict[str, str]:
+    occurrence = task.scheduled_for.isoformat() if task.scheduled_for is not None else "manual"
+    return {"region": payload["region"], "scheduled_for": occurrence}
+
+
+nightly = ScheduleConfig(
+    name="reports.nightly",
+    task=rollup.request({"region": "eu"}),
+    cron="0 0 2 * * *",
+    misfire_policy="latest",
+)
+
+
+async def main() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+
+    heartbeat = await client.put_schedule(
+        ScheduleConfig(
+            name="reports.heartbeat",
+            task=rollup.request({"region": "global"}),
+            interval=timedelta(minutes=5),
+            misfire_policy="skip",
+        )
+    )
+    await client.pause_schedule(heartbeat.id)
+    await client.resume_schedule(heartbeat.id)
+    await client.delete_schedule(heartbeat.id)
+
+    await Worker(database_url, tasks, declared_schedules=[nightly]).run()
+
+
+asyncio.run(main())
+```
+
+`ScheduleConfig` accepts either a six-field UTC `cron` expression (second, minute, hour, day of month, month, day of
+week) or a positive whole-millisecond `interval` `timedelta`. `misfire_policy` defaults to `"latest"` and also accepts
+`"skip"` or `"catch_up"` with a `catch_up_limit` between `1` and `65535`. See [Scheduling without a
+leader](../concepts/schedules.md) for how occurrences and misfire policies behave.
+
+`Client.put_schedule` upserts by schedule `name` and returns a `Schedule` with its persisted `id` and `next_run_at`.
+`Client` also exposes `get_schedule`, `pause_schedule`, `resume_schedule`, and `delete_schedule`. `Worker` reconciles
+`declared_schedules` before claiming work and rejects any schedule targeting another queue or an unregistered handler.
+
+When a handler runs a scheduled occurrence, `task.scheduled_for` holds the UTC timestamp of that occurrence instead of
+the time the worker claimed it. Manually enqueued tasks have `task.scheduled_for is None`.
 
 ## Enqueue in an application transaction
 

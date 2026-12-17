@@ -43,7 +43,7 @@ export class EnqueueRequest<Payload, Result> {
     const maxAttempts = options.maxAttempts ?? 5;
     validatePositiveInteger("handlerVersion", handlerVersion);
     validateInteger("priority", priority, -32_768, 32_767);
-    validatePositiveInteger("maxAttempts", maxAttempts);
+    validateInteger("maxAttempts", maxAttempts, 1, 65_535);
     if (options.runAt !== undefined && Number.isNaN(options.runAt.getTime())) {
       throw new TypeError("runAt must be a valid Date");
     }
