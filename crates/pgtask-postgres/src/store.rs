@@ -1866,7 +1866,7 @@ impl Store {
     }
 
     /// Renew independent leases without waiting for locked task rows. On databases predating
-    /// migration 0022, fall back to the blocking protocol for the lifetime of this store.
+    /// migration 0021, fall back to the blocking protocol for the lifetime of this store.
     pub async fn renew_leases_nonblocking(
         &self,
         leases: &[LeaseRenewal],

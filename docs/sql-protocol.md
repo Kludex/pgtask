@@ -72,7 +72,7 @@ their slot and notify the queue's ready shard. Saturated keys are skipped so oth
 
 ## Batch lease renewal
 
-Migration `0022` adds `pgtask.renew_leases_nonblocking`. It takes the same arrays of task IDs, attempts and lease tokens
+Migration `0021` adds `pgtask.renew_leases_nonblocking`. It takes the same arrays of task IDs, attempts and lease tokens
 and the same duration in milliseconds as `pgtask.renew_leases`. Supply one lease per task ID. The same ownership checks apply to both functions.
 
 | Result for a task ID | Meaning |

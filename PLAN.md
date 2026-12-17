@@ -90,7 +90,7 @@ crates/
 
 The worker runtime has separate supervised loops for claims, expired-lease recovery, batched lease renewal, worker heartbeats, queue-demand sampling, schedule materialization, notification listening, retention, and graceful shutdown. Claim and recovery batches are sized independently. One process scans queue demand for the interval and publishes the sample for every worker to report without delaying heartbeats. A handler is an async Rust function registered under an explicit stable name and version.
 
-With migration `0022`, batched renewal skips locked task rows. The worker retries a busy lease within the same
+With migration `0021`, batched renewal skips locked task rows. The worker retries a busy lease within the same
 safety window it uses for database errors. Only a confirmed renewal advances that lease's deadline.
 
 ### Language SDKs
