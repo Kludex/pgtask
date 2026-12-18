@@ -1264,3 +1264,119 @@ async fn batch_wait_for_task_results_recovers_after_listener_reconnect() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn listener_reports_hub_shutdown_when_last_store_is_dropped() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let task_id = TaskId::new();
+    let mut listener = store.result_listener(task_id).await.unwrap();
+    drop(store);
+
+    assert!(matches!(
+        timeout(Duration::from_secs(2), listener.recv()).await.unwrap(),
+        Err(PostgresError::Notification(_))
+    ));
+}
+
+#[tokio::test]
+async fn full_subscriber_buffer_still_reports_hub_disconnect() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let (store, role) = store_with_listener_role(&database_url).await;
+    store.migrate().await.unwrap();
+
+    let task_id = TaskId::new();
+    let mut full_listener = store.result_listener(task_id).await.unwrap();
+    let mut probe_listener = store.result_listener(TaskId::new()).await.unwrap();
+
+    // Fill the single-filter buffer (16) and trigger lag without reading.
+    for _ in 0..32 {
+        sqlx::query("SELECT pg_notify(pgtask.result_channel($1), $1::text)")
+            .bind(task_id.as_uuid())
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Prevent reconnect and terminate the listener backend so the hub emits a real disconnect.
+    sqlx::query(sqlx::AssertSqlSafe(format!("ALTER ROLE {role} NOLOGIN")))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let terminated: bool =
+        sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1")
+            .bind(&role)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(terminated);
+
+    // Wait until the hub has definitely dispatched the disconnect while full_listener is still full and lagged.
+    assert!(matches!(
+        timeout(Duration::from_secs(5), probe_listener.recv()).await.unwrap(),
+        Err(PostgresError::Notification(_))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), full_listener.recv()).await.unwrap(),
+        Err(PostgresError::Notification(_))
+    ));
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+        .execute(store.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ready_listener_for_keeps_multiple_queues_on_the_same_shard() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let suffix = Uuid::new_v4();
+    let mut seen: std::collections::HashMap<String, QueueName> = std::collections::HashMap::new();
+    let mut pair = None;
+    for index in 0..200 {
+        let queue = QueueName::new(format!("shard-pair-{suffix}-{index}")).unwrap();
+        let channel: String = sqlx::query_scalar("SELECT pgtask.ready_channel($1)")
+            .bind(queue.as_str())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        if let Some(first) = seen.insert(channel.clone(), queue.clone()) {
+            pair = Some((channel, first, queue));
+            break;
+        }
+    }
+    let (channel, queue_a, queue_b) = pair.expect("64 shards must collide within 200 queues");
+    let mut listener = store
+        .ready_listener_for(&[queue_a.clone(), queue_b.clone()])
+        .await
+        .unwrap();
+
+    for queue in [&queue_a, &queue_b] {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(&channel)
+            .bind(queue.as_str())
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    let first = timeout(Duration::from_secs(2), listener.recv()).await.unwrap().unwrap();
+    let second = timeout(Duration::from_secs(2), listener.recv()).await.unwrap().unwrap();
+    let payloads = std::collections::HashSet::from([first.payload().to_owned(), second.payload().to_owned()]);
+    assert_eq!(
+        payloads,
+        std::collections::HashSet::from([queue_a.to_string(), queue_b.to_string()])
+    );
+}

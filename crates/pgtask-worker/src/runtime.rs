@@ -1211,6 +1211,10 @@ async fn listen_for_ready(
                     schedule_wakeup.notify_one();
                 }
                 Ok(_) => {}
+                Err(PostgresError::NotificationReconnected) => {
+                    task_wakeup.notify_one();
+                    schedule_wakeup.notify_one();
+                }
                 Err(error) => {
                     health.set_listener(false);
                     warn!(%error, "task notification listener disconnected");
