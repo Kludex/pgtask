@@ -157,6 +157,8 @@ fi
 target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" retention coverage-cli --limit 1 >/dev/null
 target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" \
     cancel 00000000-0000-0000-0000-000000000001 >/dev/null
+target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" \
+    retry 00000000-0000-0000-0000-000000000001 >/dev/null
 target/debug/pgtask --database-url "$PGTASK_DATABASE_URL" configure-grants \
     --owner "$PGTASK_COVERAGE_OWNER" \
     --producer pgtask_test_producer \

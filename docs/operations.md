@@ -35,7 +35,7 @@ pgtask queue put default \
   --starvation-timeout-seconds 300
 pgtask queue concurrency set default openrouter/kimi-k2.6 --limit 4
 pgtask queue concurrency delete default openrouter/kimi-k2.6
-pgtask retry <task-id> --actor ops
+pgtask retry "$TASK_ID" --actor ops
 pgtask retention default --limit 1000
 ```
 

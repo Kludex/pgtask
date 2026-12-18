@@ -181,6 +181,63 @@ async fn retries_a_task_through_the_cli() {
         String::from_utf8(not_retryable.stdout).unwrap(),
         format!("task {task_id} is not retryable\n")
     );
+
+    let queue_name = QueueName::new(format!("cli-retry-failed-{}", TaskId::new())).unwrap();
+    let task_name = TaskName::new("cli-retry-failed").unwrap();
+    let mut failed_request = EnqueueRequest::new(task_name.clone(), json!({}));
+    failed_request.queue_name = queue_name.clone();
+    failed_request.max_attempts = 1;
+    let failed_id = store.enqueue(&failed_request).await.unwrap().task_id;
+    let claimed = store
+        .claim(
+            &queue_name,
+            pgtask::core::WorkerId::new(),
+            &[(task_name, pgtask::core::HandlerVersion::default())],
+            1,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        store
+            .fail(
+                claimed.id,
+                claimed.attempt,
+                claimed.lease_token.unwrap(),
+                &json!({"type": "handler_error", "message": "boom"}),
+                None,
+            )
+            .await
+            .unwrap(),
+        Some(pgtask::core::TaskState::Failed)
+    );
+    let retried_default = Command::new(env!("CARGO_BIN_EXE_pgtask"))
+        .args(["retry", &failed_id.to_string()])
+        .env("PGTASK_DATABASE_URL", &database_url)
+        .output()
+        .unwrap();
+    assert!(
+        retried_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried_default.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(retried_default.stdout).unwrap(),
+        format!("task {failed_id} retried\n")
+    );
+    assert_eq!(
+        store.task_result(failed_id).await.unwrap().unwrap().state,
+        pgtask::core::TaskState::Pending
+    );
+
+    let empty_actor = Command::new(env!("CARGO_BIN_EXE_pgtask"))
+        .args(["retry", &failed_id.to_string(), "--actor", ""])
+        .env("PGTASK_DATABASE_URL", &database_url)
+        .output()
+        .unwrap();
+    assert!(!empty_actor.status.success());
 }
 
 #[tokio::test]
