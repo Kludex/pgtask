@@ -765,7 +765,7 @@ async fn worker_records_handler_panics_without_crashing() {
     );
 
     let mut config = WorkerConfig::new(queue_name);
-    config.lease_duration = Duration::from_millis(30);
+    config.lease_duration = Duration::from_secs(1);
     config.poll_interval = Duration::from_millis(5);
     let worker = Worker::new(store.clone(), registry, config).unwrap();
     let shutdown = CancellationToken::new();
