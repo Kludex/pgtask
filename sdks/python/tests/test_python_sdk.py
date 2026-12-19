@@ -1807,3 +1807,111 @@ async def test_worker_runs_declared_and_dynamic_schedules_with_scheduled_for() -
         await client.delete_schedule(declared_id)
         if dynamic_id is not None:
             await client.delete_schedule(dynamic_id)
+
+
+@pytest.mark.anyio
+async def test_engine_spans_and_metrics_export_to_python_opentelemetry_providers() -> None:
+    from opentelemetry import metrics, trace
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import SpanKind
+
+    span_exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[metric_reader])
+    trace.set_tracer_provider(tracer_provider)
+    metrics.set_meter_provider(meter_provider)
+
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    queue_name = f"python-otel-{os.urandom(8).hex()}"
+    registry = TaskRegistry(queue_name)
+    app_tracer = trace.get_tracer("test-app")
+
+    @registry.task("python.otel-job")
+    async def otel_job(task: Task, payload: dict[str, int]) -> int:
+        async def compute() -> int:
+            with app_tracer.start_as_current_span("handler.work"):
+                return payload["value"] * 2
+
+        return await task.step("compute", compute)
+
+    worker = Worker(database_url, registry, concurrency=2)
+    running = asyncio.create_task(worker.run())
+    try:
+        with app_tracer.start_as_current_span("api.submit"):
+            handle = await client.enqueue(otel_job.request({"value": 21}))
+        result = await handle.result(timeout=5.0)
+        assert result is not None and result.state == "succeeded" and result.result == 42
+    finally:
+        worker.shutdown()
+        await running
+
+    spans = span_exporter.get_finished_spans()
+    by_name = {span.name: span for span in spans}
+    api_submit = by_name["api.submit"]
+    enqueue_span = by_name["pgtask.enqueue"]
+    execute_span = by_name["pgtask.execute"]
+    checkpoint_span = by_name["pgtask.checkpoint"]
+    handler_work = by_name["handler.work"]
+
+    assert api_submit.context is not None
+    assert enqueue_span.context is not None and enqueue_span.parent is not None
+    assert execute_span.context is not None and execute_span.parent is not None
+    assert checkpoint_span.context is not None and checkpoint_span.parent is not None
+    assert handler_work.context is not None and handler_work.parent is not None
+
+    trace_id = api_submit.context.trace_id
+    assert enqueue_span.context.trace_id == trace_id
+    assert enqueue_span.parent.span_id == api_submit.context.span_id
+    assert enqueue_span.kind == SpanKind.PRODUCER
+    assert enqueue_span.attributes is not None
+    assert enqueue_span.attributes["pgtask.queue.name"] == queue_name
+    assert enqueue_span.attributes["pgtask.task.name"] == "python.otel-job"
+
+    assert execute_span.context.trace_id == trace_id
+    assert execute_span.parent.span_id == enqueue_span.context.span_id
+    assert execute_span.kind == SpanKind.CONSUMER
+    assert execute_span.attributes is not None
+    assert execute_span.attributes["pgtask.task.id"] == handle.id
+    assert execute_span.attributes["pgtask.queue.name"] == queue_name
+    assert execute_span.attributes["pgtask.task.name"] == "python.otel-job"
+    assert execute_span.attributes["pgtask.task.attempt"] == "1"
+
+    assert checkpoint_span.context.trace_id == trace_id
+    assert checkpoint_span.parent.span_id == execute_span.context.span_id
+    assert handler_work.context.trace_id == trace_id
+    assert handler_work.parent.span_id == execute_span.context.span_id
+    assert any(
+        span.name == "pgtask.claim"
+        and span.attributes is not None
+        and span.attributes.get("pgtask.queue.name") == queue_name
+        for span in spans
+    )
+
+    metrics_data = metric_reader.get_metrics_data()
+    assert metrics_data is not None
+    metric_names = {
+        metric.name
+        for resource_metrics in metrics_data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+    }
+    assert {
+        "pgtask.tasks",
+        "pgtask.queue.latency",
+        "pgtask.execution.duration",
+        "pgtask.worker.concurrency.configured",
+        "pgtask.worker.concurrency.effective",
+        "pgtask.worker.handlers.active",
+        "pgtask.worker.slots.available",
+    }.issubset(metric_names)
+
+    tracer_provider.shutdown()
+    meter_provider.shutdown()

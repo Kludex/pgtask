@@ -196,16 +196,16 @@ coverage_web_pid=
 
 mkdir -p target/llvm-cov
 cargo llvm-cov report \
-    --ignore-filename-regex 'sdks/python/src/lib.rs' \
+    --ignore-filename-regex 'sdks/python/src/.*\.rs' \
     --text \
     --show-missing-lines \
     --output-path target/llvm-cov/missing.txt
 cargo llvm-cov report \
-    --ignore-filename-regex 'sdks/python/src/lib.rs' \
+    --ignore-filename-regex 'sdks/python/src/.*\.rs' \
     --json \
     --output-path target/llvm-cov/report.json
 cargo llvm-cov report \
-    --ignore-filename-regex 'sdks/python/src/lib.rs' \
+    --ignore-filename-regex 'sdks/python/src/.*\.rs' \
     --fail-under-lines 98
 
 (cd sdks/python && uv run --no-sync maturin develop --all-features)

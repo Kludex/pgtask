@@ -1,5 +1,7 @@
 #![doc = "Python bindings for pgtask."]
 
+mod telemetry;
+
 use std::{
     collections::HashSet,
     net::SocketAddr,
@@ -7,6 +9,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+use opentelemetry::trace::FutureExt as _;
 
 use pgtask::{
     core::{
@@ -230,23 +234,33 @@ impl PythonClient {
 
     fn enqueue<'py>(&self, py: Python<'py>, request: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let request: EnqueueRequest = depythonize(request).map_err(value_error)?;
+        let parent_cx = telemetry::parent_context_from_python(py);
         let store = self.store.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let result = store.enqueue(&request).await.map_err(runtime_error)?;
-            Ok((result.task_id.to_string(), result.created))
-        })
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move {
+                let result = store.enqueue(&request).await.map_err(runtime_error)?;
+                Ok((result.task_id.to_string(), result.created))
+            }
+            .with_context(parent_cx),
+        )
     }
 
     fn enqueue_many<'py>(&self, py: Python<'py>, requests: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let requests: Vec<EnqueueRequest> = depythonize(requests).map_err(value_error)?;
+        let parent_cx = telemetry::parent_context_from_python(py);
         let store = self.store.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let results = store.enqueue_many(&requests).await.map_err(runtime_error)?;
-            Ok(results
-                .into_iter()
-                .map(|result| (result.task_id.to_string(), result.created))
-                .collect::<Vec<_>>())
-        })
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move {
+                let results = store.enqueue_many(&requests).await.map_err(runtime_error)?;
+                Ok(results
+                    .into_iter()
+                    .map(|result| (result.task_id.to_string(), result.created))
+                    .collect::<Vec<_>>())
+            }
+            .with_context(parent_cx),
+        )
     }
 
     fn task_result<'py>(&self, py: Python<'py>, task_id: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -487,17 +501,23 @@ impl PythonTaskContext {
         }
         let context = self.inner.clone();
         let step_name = StepName::new(name).map_err(value_error)?;
+        let parent_cx = telemetry::parent_context_from_python(py);
         let locals = pyo3_async_runtimes::TaskLocals::with_running_loop(py)?.copy_context(py)?;
-        pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals.clone(), async move {
-            let raised = StepException::default();
-            let value = context
-                .step(&step_name, occurrence, || {
-                    run_python_operation(operation, locals, raised.clone())
-                })
-                .await
-                .map_err(|error| raised.take().unwrap_or_else(|| handler_error(&error)))?;
-            Python::attach(|py| pythonize(py, &value).map(Bound::unbind).map_err(value_error))
-        })
+        pyo3_async_runtimes::tokio::future_into_py_with_locals(
+            py,
+            locals.clone(),
+            async move {
+                let raised = StepException::default();
+                let value = context
+                    .step(&step_name, occurrence, || {
+                        run_python_operation(operation, locals, raised.clone())
+                    })
+                    .await
+                    .map_err(|error| raised.take().unwrap_or_else(|| handler_error(&error)))?;
+                Python::attach(|py| pythonize(py, &value).map(Bound::unbind).map_err(value_error))
+            }
+            .with_context(parent_cx),
+        )
     }
 
     fn sleep_for<'py>(
@@ -571,13 +591,18 @@ impl PythonTaskContext {
         let context = self.inner.clone();
         let step_name = StepName::new(step_name).map_err(value_error)?;
         let request: EnqueueRequest = depythonize(request).map_err(value_error)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            context
-                .spawn(&step_name, occurrence, &request)
-                .await
-                .map(|task_id| task_id.to_string())
-                .map_err(|error| handler_error(&error))
-        })
+        let parent_cx = telemetry::parent_context_from_python(py);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move {
+                context
+                    .spawn(&step_name, occurrence, &request)
+                    .await
+                    .map(|task_id| task_id.to_string())
+                    .map_err(|error| handler_error(&error))
+            }
+            .with_context(parent_cx),
+        )
     }
 
     #[pyo3(signature = (step_name, occurrence, task_id, timeout=None))]
@@ -1137,7 +1162,7 @@ fn handler_error(error: &HandlerError) -> PyErr {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    pgtask::otel::configure_propagation();
+    telemetry::install();
     module.add_class::<PythonClient>()?;
     module.add_class::<PythonTaskChanges>()?;
     module.add_class::<PythonTaskContext>()?;

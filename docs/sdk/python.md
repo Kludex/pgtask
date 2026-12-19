@@ -179,7 +179,12 @@ while True:
 
 The query and listener endpoints default to the same URL. Set `listener_url` when queries use a transaction-pooling proxy. The listener endpoint must support PostgreSQL sessions. `max_query_connections` defaults to 10, `max_listener_connections` defaults to 1 because the Rust engine multiplexes subscriptions, and `acquire_timeout` configures how long a query waits for a free pool connection before timing out (defaults to 30 seconds).
 
-The client injects the active Python OpenTelemetry context into task headers. The worker restores that context around the Python handler. Database cancellation cancels the Python coroutine and runs its `finally` blocks.
+The client injects the active Python OpenTelemetry context into task headers. The Rust engine bridges all `pgtask.*`
+spans (`pgtask.enqueue`, `pgtask.enqueue_many`, `pgtask.claim`, `pgtask.execute`, `pgtask.checkpoint`, `pgtask.spawn`,
+`pgtask.schedule.materialize`) and metrics (`pgtask.tasks`, `pgtask.queue.latency`, `pgtask.execution.duration`, worker
+gauges, and schedule metrics) into Python's active `TracerProvider` and `MeterProvider`, so any Python OpenTelemetry
+setup - Logfire, OTLP, or custom processors - receives them automatically and nests Python handler spans under
+`pgtask.execute`. Database cancellation cancels the Python coroutine and runs its `finally` blocks.
 
 ## Enqueue a batch
 
