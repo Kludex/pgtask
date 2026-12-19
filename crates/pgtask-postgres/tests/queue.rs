@@ -9,7 +9,7 @@ use pgtask_core::{
     ConcurrencyKey, EnqueueRequest, EnqueueResult, HandlerVersion, LeaseRenewal, QueueConfig, QueueName, RetryPolicy,
     STORAGE_PROTOCOL_RANGE, STORAGE_PROTOCOL_VERSION, StepName, TaskId, TaskName, TaskState, WorkerId,
 };
-use pgtask_postgres::{PostgresError, SpawnRequest, Store, StoreConfig, TaskCompletion, TaskFailure};
+use pgtask_postgres::{CheckpointCursor, PostgresError, SpawnRequest, Store, StoreConfig, TaskCompletion, TaskFailure};
 use serde_json::json;
 use sqlx::{
     Acquire, PgConnection,
@@ -2163,6 +2163,107 @@ async fn task_checkpoints_lists_one_tasks_checkpoints_oldest_first() {
     }
 
     assert_eq!(store.task_checkpoints(task_id).await.unwrap(), committed);
+}
+
+#[tokio::test]
+async fn task_snapshot_fetches_only_new_checkpoints_after_cursor() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    assert_eq!(store.task_snapshot(TaskId::new(), None).await.unwrap(), None);
+
+    let queue_name = QueueName::new(format!("snapshot-delta-{}", Uuid::new_v4())).unwrap();
+    let task_name = TaskName::new("snapshot-delta-task").unwrap();
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+    let task_id = store.enqueue(&request).await.unwrap().task_id;
+
+    let initial = store.task_snapshot(task_id, None).await.unwrap().unwrap();
+    assert_eq!(initial.result.state, TaskState::Pending);
+    assert!(initial.reset);
+    assert!(initial.checkpoints.is_empty());
+
+    let task = store
+        .claim(
+            &queue_name,
+            WorkerId::new(),
+            &[(task_name, HandlerVersion::default())],
+            1,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    let first = store
+        .commit_checkpoint(
+            task.id,
+            task.attempt,
+            task.lease_token.unwrap(),
+            &StepName::new("nullable").unwrap(),
+            0,
+            &json!(null),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let after_first = store.task_snapshot(task_id, None).await.unwrap().unwrap();
+    assert_eq!(after_first.result.state, TaskState::Running);
+    assert!(after_first.reset);
+    assert_eq!(after_first.checkpoints, vec![first.clone()]);
+
+    let cursor = CheckpointCursor {
+        through: first.created_at,
+        seen: 1,
+    };
+    let unchanged = store.task_snapshot(task_id, Some(cursor)).await.unwrap().unwrap();
+    assert_eq!(unchanged.result.state, TaskState::Running);
+    assert!(!unchanged.reset);
+    assert!(unchanged.checkpoints.is_empty());
+
+    let second = store
+        .commit_checkpoint(
+            task.id,
+            task.attempt,
+            task.lease_token.unwrap(),
+            &StepName::new("second").unwrap(),
+            0,
+            &json!({"n": 2}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let after_second = store.task_snapshot(task_id, Some(cursor)).await.unwrap().unwrap();
+    assert_eq!(after_second.result.state, TaskState::Running);
+    if second.created_at > first.created_at {
+        assert!(!after_second.reset);
+        assert_eq!(after_second.checkpoints, vec![second.clone()]);
+    } else {
+        assert!(after_second.reset);
+        assert_eq!(after_second.checkpoints, store.task_checkpoints(task_id).await.unwrap());
+    }
+
+    assert!(
+        store
+            .complete(task.id, task.attempt, task.lease_token.unwrap(), Some(&json!("done")))
+            .await
+            .unwrap()
+    );
+    let final_cursor = CheckpointCursor {
+        through: second.created_at,
+        seen: 2,
+    };
+    let finished = store.task_snapshot(task_id, Some(final_cursor)).await.unwrap().unwrap();
+    assert_eq!(finished.result.state, TaskState::Succeeded);
+    assert_eq!(finished.result.result, Some(json!("done")));
+    assert!(!finished.reset);
+    assert!(finished.checkpoints.is_empty());
 }
 
 #[tokio::test]

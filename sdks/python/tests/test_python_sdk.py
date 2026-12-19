@@ -248,6 +248,77 @@ async def test_watch_survives_a_timeout_and_skips_wakeups_that_change_nothing() 
         await anext(updates)
 
 
+@pytest.mark.anyio
+async def test_watch_recovers_when_an_earlier_checkpoint_commits_late() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-watch-reset-{os.urandom(8).hex()}")
+    commit_earlier = asyncio.Event()
+    run_after = asyncio.Event()
+    finish = asyncio.Event()
+
+    @registry.task("python.watch.reset")
+    async def run(task: Task, payload: None) -> str:
+        async def earlier() -> str:
+            return "first"
+
+        async def later() -> str:
+            return "second"
+
+        async def after() -> str:
+            return "third"
+
+        async with await AsyncConnection.connect(database_url, autocommit=True) as connection:
+            async with connection.transaction():
+                await task.step_on(connection, "earlier", earlier)
+                await asyncio.sleep(0.01)
+                await task.step("later", later)
+                await commit_earlier.wait()
+            await run_after.wait()
+            await task.step("after", after)
+        await finish.wait()
+        return "done"
+
+    handle = await client.enqueue(run.request(None))
+    worker = Worker(database_url, registry)
+    updates = handle.watch()
+    assert (await anext(updates)).state == "pending"
+
+    running = asyncio.create_task(worker.run())
+    try:
+        only_later = await asyncio.wait_for(anext(updates), timeout=5)
+        assert [(c.step_name, c.value) for c in only_later.checkpoints] == [("later", "second")]
+        only_later.checkpoints.clear()
+
+        commit_earlier.set()
+        recovered = await asyncio.wait_for(anext(updates), timeout=5)
+        assert [(c.step_name, c.value) for c in recovered.checkpoints] == [
+            ("earlier", "first"),
+            ("later", "second"),
+        ]
+
+        run_after.set()
+        with_after = await asyncio.wait_for(anext(updates), timeout=5)
+        assert [(c.step_name, c.value) for c in with_after.checkpoints] == [
+            ("earlier", "first"),
+            ("later", "second"),
+            ("after", "third"),
+        ]
+
+        finish.set()
+        finished = await asyncio.wait_for(anext(updates), timeout=5)
+        assert finished.state == "succeeded"
+        assert finished.result == "done"
+        assert finished.checkpoints == with_after.checkpoints
+    finally:
+        commit_earlier.set()
+        run_after.set()
+        finish.set()
+        worker.shutdown()
+        await running
+
+
 async def wait_for_claim_batches(
     connection: AsyncConnection[Any], task_ids: list[str], expected_claimed: int
 ) -> list[int]:
