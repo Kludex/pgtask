@@ -1943,17 +1943,15 @@ impl Store {
         let Some(first) = rows.next() else {
             return Ok(None);
         };
-        let reset = first.reset;
-        let result = first
-            .result
-            .into_task_result()?
-            .ok_or_else(|| PostgresError::InvalidTask("missing task result in task_snapshot".to_owned()))?;
+        let (result, reset, first_checkpoint) = first.into_parts()?;
+        let result =
+            result.ok_or_else(|| PostgresError::InvalidTask("missing task result in task_snapshot".to_owned()))?;
         let mut checkpoints = Vec::with_capacity(rows.len() + 1);
-        if let Some(checkpoint) = first.checkpoint.into_checkpoint()? {
+        if let Some(checkpoint) = first_checkpoint {
             checkpoints.push(checkpoint);
         }
         for row in rows {
-            if let Some(checkpoint) = row.checkpoint.into_checkpoint()? {
+            if let (_, _, Some(checkpoint)) = row.into_parts()? {
                 checkpoints.push(checkpoint);
             }
         }
@@ -2852,7 +2850,10 @@ struct ChannelTaskResultRow {
 }
 
 #[derive(FromRow)]
-struct OptionalCheckpointRow {
+struct TaskSnapshotRow {
+    #[sqlx(flatten)]
+    result: OptionalTaskResultRow,
+    reset: bool,
     task_id: Option<Uuid>,
     handler_version: Option<i32>,
     step_name: Option<String>,
@@ -2861,9 +2862,10 @@ struct OptionalCheckpointRow {
     created_at: Option<OffsetDateTime>,
 }
 
-impl OptionalCheckpointRow {
-    fn into_checkpoint(self) -> Result<Option<Checkpoint>, PostgresError> {
-        match (
+impl TaskSnapshotRow {
+    fn into_parts(self) -> Result<(Option<TaskResult>, bool, Option<Checkpoint>), PostgresError> {
+        let result = self.result.into_task_result()?;
+        let checkpoint = match (
             self.task_id,
             self.handler_version,
             self.step_name,
@@ -2871,7 +2873,6 @@ impl OptionalCheckpointRow {
             self.value,
             self.created_at,
         ) {
-            (None, None, None, None, None, None) => Ok(None),
             (
                 Some(task_id),
                 Some(handler_version),
@@ -2879,29 +2880,18 @@ impl OptionalCheckpointRow {
                 Some(occurrence),
                 Some(value),
                 Some(created_at),
-            ) => Checkpoint::try_from(CheckpointRow {
+            ) => Some(Checkpoint::try_from(CheckpointRow {
                 task_id,
                 handler_version,
                 step_name,
                 occurrence,
                 value,
                 created_at,
-            })
-            .map(Some),
-            _ => Err(PostgresError::InvalidTask(
-                "incomplete checkpoint row returned by task_snapshot".to_owned(),
-            )),
-        }
+            })?),
+            _ => None,
+        };
+        Ok((result, self.reset, checkpoint))
     }
-}
-
-#[derive(FromRow)]
-struct TaskSnapshotRow {
-    #[sqlx(flatten)]
-    result: OptionalTaskResultRow,
-    reset: bool,
-    #[sqlx(flatten)]
-    checkpoint: OptionalCheckpointRow,
 }
 
 fn record_wait_outcome(outcomes: &mut [TaskResultWait], positions: &[usize], outcome: &TaskResultWait) {
