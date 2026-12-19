@@ -154,7 +154,9 @@ reread is how you see the changes that send no notification:
 - A checkpoint PostgreSQL records itself, when a child finishes or a wait times out.
 - A checkpoint recorded by a worker older than this release.
 
-Every update reads all the checkpoints of the task. Keep checkpoint values small on tasks you watch.
+Each update fetches only newly recorded checkpoints and reuses earlier `Checkpoint` objects in a new list, falling back
+to a full read only if an earlier checkpoint commits out of timestamp order. Treat `checkpoint.value` as read-only so
+later updates are not affected.
 
 `watch` returns a plain async iterator, not an async generator. A timeout around `anext()` does not end it, so you can
 send a keep-alive while nothing changes:

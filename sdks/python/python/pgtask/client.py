@@ -279,19 +279,11 @@ class TaskUpdate(Generic[ResultT]):
     completed_at: datetime | None
 
     @classmethod
-    def from_native(cls, value: dict[str, Any]) -> TaskUpdate[ResultT]:
+    def from_native(cls, value: dict[str, Any], checkpoints: list[Checkpoint]) -> TaskUpdate[ResultT]:
         completed_at = value["completed_at"]
         return cls(
             state=cast(TaskState, value["state"]),
-            checkpoints=[
-                Checkpoint(
-                    step_name=str(checkpoint["step_name"]),
-                    occurrence=int(checkpoint["occurrence"]),
-                    value=cast(JSONValue, checkpoint["value"]),
-                    created_at=_parse_datetime(checkpoint["created_at"]),
-                )
-                for checkpoint in value["checkpoints"]
-            ],
+            checkpoints=checkpoints,
             result=cast(ResultT | None, value["result"]),
             error=value["error"],
             completed_at=_parse_datetime(completed_at) if completed_at is not None else None,
@@ -774,7 +766,8 @@ class _TaskUpdates(Generic[ResultT]):
         self._native = native
         self._task_id = task_id
         self._changes: _native.TaskChanges | None = None
-        self._last: TaskUpdate[ResultT] | None = None
+        self._checkpoints: list[Checkpoint] = []
+        self._last: tuple[TaskState, tuple[Checkpoint, ...], ResultT | None, JSONValue, datetime | None] | None = None
         self._stale = True
         self._finished = False
 
@@ -790,14 +783,29 @@ class _TaskUpdates(Generic[ResultT]):
                 # Set before waiting: a cancelled wait may have consumed a wakeup.
                 self._stale = True
                 await self._changes.wait()
-            value = await self._native.task_snapshot(self._task_id)
+            through = self._checkpoints[-1].created_at.isoformat() if self._checkpoints else None
+            value = await self._native.task_snapshot(self._task_id, through, len(self._checkpoints))
             self._stale = False
             if value is None:
                 self._finished = True
                 break
-            update: TaskUpdate[ResultT] = TaskUpdate.from_native(value)
+            fetched = [
+                Checkpoint(
+                    step_name=str(checkpoint["step_name"]),
+                    occurrence=int(checkpoint["occurrence"]),
+                    value=cast(JSONValue, checkpoint["value"]),
+                    created_at=_parse_datetime(checkpoint["created_at"]),
+                )
+                for checkpoint in value["checkpoints"]
+            ]
+            if value["reset"]:
+                self._checkpoints = fetched
+            else:
+                self._checkpoints.extend(fetched)
+            update: TaskUpdate[ResultT] = TaskUpdate.from_native(value, list(self._checkpoints))
             self._finished = update.completed_at is not None
-            if update != self._last:
-                self._last = update
+            snapshot = (update.state, tuple(self._checkpoints), update.result, update.error, update.completed_at)
+            if snapshot != self._last:
+                self._last = snapshot
                 return update
         raise StopAsyncIteration

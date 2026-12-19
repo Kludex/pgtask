@@ -604,6 +604,19 @@ pub struct QueueDemandSample {
     pub unroutable_tasks: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointCursor {
+    pub through: OffsetDateTime,
+    pub seen: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskSnapshot {
+    pub result: TaskResult,
+    pub checkpoints: Vec<Checkpoint>,
+    pub reset: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SignalWaitRequest<'a> {
     pub task_id: TaskId,
@@ -1857,6 +1870,100 @@ impl Store {
         rows.into_iter().map(Checkpoint::try_from).collect()
     }
 
+    /// A task's current outcome together with either all checkpoints (`reset == true`) or only
+    /// checkpoints recorded after `cursor` (`reset == false`), read in one statement snapshot.
+    pub async fn task_snapshot(
+        &self,
+        task_id: TaskId,
+        cursor: Option<CheckpointCursor>,
+    ) -> Result<Option<TaskSnapshot>, PostgresError> {
+        let (through, seen) = match cursor {
+            Some(cursor) => (
+                Some(cursor.through),
+                Some(i64::try_from(cursor.seen).map_err(invalid_number)?),
+            ),
+            None => (None, None),
+        };
+        let rows: Vec<TaskSnapshotRow> = sqlx::query_as(
+            r"
+            WITH result_row AS MATERIALIZED (
+                SELECT state, result, error, completed_at
+                FROM pgtask.task_result($1)
+            ),
+            all_checkpoints AS MATERIALIZED (
+                SELECT c.task_id, c.handler_version, c.step_name, c.occurrence, c.value, c.created_at, c.ordinality
+                FROM pgtask.task_checkpoints($1) WITH ORDINALITY AS c
+                WHERE EXISTS (SELECT 1 FROM result_row)
+            ),
+            prefix AS MATERIALIZED (
+                SELECT
+                    $2::timestamptz IS NULL
+                    OR count(*) IS DISTINCT FROM $3::bigint AS reset
+                FROM all_checkpoints
+                WHERE created_at <= $2::timestamptz
+            ),
+            delta AS (
+                SELECT
+                    prefix.reset,
+                    c.task_id,
+                    c.handler_version,
+                    c.step_name,
+                    c.occurrence,
+                    c.value,
+                    c.created_at,
+                    row_number() OVER (ORDER BY c.ordinality) AS row_num
+                FROM prefix
+                LEFT JOIN all_checkpoints AS c
+                    ON prefix.reset OR c.created_at > $2::timestamptz
+            )
+            SELECT
+                CASE WHEN d.row_num = 1 THEN r.state END AS state,
+                CASE WHEN d.row_num = 1 THEN r.result END AS result,
+                CASE WHEN d.row_num = 1 THEN r.error END AS error,
+                CASE WHEN d.row_num = 1 THEN r.completed_at END AS completed_at,
+                d.reset,
+                d.task_id,
+                d.handler_version,
+                d.step_name,
+                d.occurrence,
+                d.value,
+                d.created_at
+            FROM result_row AS r
+            CROSS JOIN delta AS d
+            ORDER BY d.row_num
+            ",
+        )
+        .bind(task_id.as_uuid())
+        .bind(through)
+        .bind(seen)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut rows = rows.into_iter();
+        let Some(first) = rows.next() else {
+            return Ok(None);
+        };
+        let reset = first.reset;
+        let result = first
+            .result
+            .into_task_result()?
+            .ok_or_else(|| PostgresError::InvalidTask("missing task result in task_snapshot".to_owned()))?;
+        let mut checkpoints = Vec::with_capacity(rows.len() + 1);
+        if let Some(checkpoint) = first.checkpoint.into_checkpoint()? {
+            checkpoints.push(checkpoint);
+        }
+        for row in rows {
+            if let Some(checkpoint) = row.checkpoint.into_checkpoint()? {
+                checkpoints.push(checkpoint);
+            }
+        }
+        Ok(Some(TaskSnapshot {
+            result,
+            checkpoints,
+            reset,
+        }))
+    }
+
     pub async fn commit_checkpoint(
         &self,
         task_id: TaskId,
@@ -2742,6 +2849,59 @@ struct ChannelTaskResultRow {
     channel: String,
     #[sqlx(flatten)]
     result: OptionalTaskResultRow,
+}
+
+#[derive(FromRow)]
+struct OptionalCheckpointRow {
+    task_id: Option<Uuid>,
+    handler_version: Option<i32>,
+    step_name: Option<String>,
+    occurrence: Option<i32>,
+    value: Option<Value>,
+    created_at: Option<OffsetDateTime>,
+}
+
+impl OptionalCheckpointRow {
+    fn into_checkpoint(self) -> Result<Option<Checkpoint>, PostgresError> {
+        match (
+            self.task_id,
+            self.handler_version,
+            self.step_name,
+            self.occurrence,
+            self.value,
+            self.created_at,
+        ) {
+            (None, None, None, None, None, None) => Ok(None),
+            (
+                Some(task_id),
+                Some(handler_version),
+                Some(step_name),
+                Some(occurrence),
+                Some(value),
+                Some(created_at),
+            ) => Checkpoint::try_from(CheckpointRow {
+                task_id,
+                handler_version,
+                step_name,
+                occurrence,
+                value,
+                created_at,
+            })
+            .map(Some),
+            _ => Err(PostgresError::InvalidTask(
+                "incomplete checkpoint row returned by task_snapshot".to_owned(),
+            )),
+        }
+    }
+}
+
+#[derive(FromRow)]
+struct TaskSnapshotRow {
+    #[sqlx(flatten)]
+    result: OptionalTaskResultRow,
+    reset: bool,
+    #[sqlx(flatten)]
+    checkpoint: OptionalCheckpointRow,
 }
 
 fn record_wait_outcome(outcomes: &mut [TaskResultWait], positions: &[usize], outcome: &TaskResultWait) {

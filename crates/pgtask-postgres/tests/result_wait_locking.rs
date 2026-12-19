@@ -3,7 +3,7 @@ use std::time::Duration;
 use pgtask_core::{
     EnqueueRequest, HandlerVersion, LeaseRenewal, QueueName, StepName, Task, TaskName, TaskState, WorkerId,
 };
-use pgtask_postgres::{SpawnRequest, Store};
+use pgtask_postgres::{CheckpointCursor, SpawnRequest, Store};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -332,4 +332,64 @@ async fn nonblocking_renewal_distinguishes_a_busy_lease_from_a_lost_one() {
     let batch = store.renew_leases_nonblocking(&leases, duration).await.unwrap();
     assert_eq!(batch.renewed, [tasks[0].id].into());
     assert!(batch.busy.is_empty());
+}
+
+#[tokio::test]
+async fn task_snapshot_resets_when_an_earlier_transactional_checkpoint_commits_late() {
+    let Some(store) = connect().await else { return };
+    let task = family(&store, 1).await.pop().unwrap();
+
+    let mut earlier = store.pool().begin().await.unwrap();
+    assert_eq!(checkpoint(&mut earlier, &task).await, Some(true));
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let later = store
+        .commit_checkpoint(
+            task.id,
+            task.attempt,
+            task.lease_token.unwrap(),
+            &StepName::new("later").unwrap(),
+            0,
+            &json!("later"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let first_snapshot = store.task_snapshot(task.id, None).await.unwrap().unwrap();
+    assert!(first_snapshot.reset);
+    assert_eq!(first_snapshot.checkpoints, vec![later.clone()]);
+
+    earlier.commit().await.unwrap();
+
+    let cursor = CheckpointCursor {
+        through: later.created_at,
+        seen: 1,
+    };
+    let recovered = store.task_snapshot(task.id, Some(cursor)).await.unwrap().unwrap();
+    assert!(recovered.reset);
+    assert_eq!(recovered.checkpoints, store.task_checkpoints(task.id).await.unwrap());
+    assert_eq!(recovered.checkpoints.len(), 2);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let third = store
+        .commit_checkpoint(
+            task.id,
+            task.attempt,
+            task.lease_token.unwrap(),
+            &StepName::new("third").unwrap(),
+            0,
+            &json!("third"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let next_cursor = CheckpointCursor {
+        through: recovered.checkpoints.last().unwrap().created_at,
+        seen: 2,
+    };
+    let delta = store.task_snapshot(task.id, Some(next_cursor)).await.unwrap().unwrap();
+    assert!(!delta.reset);
+    assert_eq!(delta.checkpoints, vec![third]);
 }
