@@ -1834,8 +1834,12 @@ async def test_engine_spans_and_metrics_export_to_python_opentelemetry_providers
     registry = TaskRegistry(queue_name)
     app_tracer = trace.get_tracer("test-app")
 
+    observed_trace_state: list[str] = []
+
     @registry.task("python.otel-job")
     async def otel_job(task: Task, payload: dict[str, int]) -> int:
+        observed_trace_state.append(get_current_span().get_span_context().trace_state.to_header())
+
         async def compute() -> int:
             with app_tracer.start_as_current_span("handler.work"):
                 return payload["value"] * 2
@@ -1845,13 +1849,28 @@ async def test_engine_spans_and_metrics_export_to_python_opentelemetry_providers
     worker = Worker(database_url, registry, concurrency=2)
     running = asyncio.create_task(worker.run())
     try:
-        with app_tracer.start_as_current_span("api.submit"):
-            handle = await client.enqueue(otel_job.request({"value": 21}))
+        parent = NonRecordingSpan(
+            SpanContext(
+                trace_id=0x11111111111111111111111111111111,
+                span_id=0x2222222222222222,
+                is_remote=False,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                trace_state=TraceState([("vendor", "abc")]),
+            )
+        )
+        token = attach_context(set_span_in_context(parent))
+        try:
+            with app_tracer.start_as_current_span("api.submit"):
+                handle = await client.enqueue(otel_job.request({"value": 21}))
+        finally:
+            detach_context(token)
         result = await handle.result(timeout=5.0)
         assert result is not None and result.state == "succeeded" and result.result == 42
     finally:
         worker.shutdown()
         await running
+
+    assert observed_trace_state == ["vendor=abc"]
 
     spans = span_exporter.get_finished_spans()
     by_name = {span.name: span for span in spans}

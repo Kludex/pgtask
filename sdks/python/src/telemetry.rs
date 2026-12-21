@@ -313,7 +313,11 @@ fn span_context_from_python(span_context: &Bound<'_, PyAny>) -> Option<SpanConte
         .getattr("trace_state")
         .ok()
         .and_then(|state| state.call_method0("items").ok())
-        .and_then(|items| items.extract::<Vec<(String, String)>>().ok())
+        .and_then(|items| items.try_iter().ok())
+        .map(|iter| {
+            iter.filter_map(|item| item.ok().and_then(|pair| pair.extract::<(String, String)>().ok()))
+                .collect::<Vec<_>>()
+        })
         .and_then(|pairs| TraceState::from_key_value(pairs).ok())
         .unwrap_or_default();
     Some(SpanContext::new(
