@@ -10,7 +10,7 @@ fn main() {
 }
 ```
 
-`pgtask` uses the global OpenTelemetry providers. It does not select an exporter or telemetry backend. This keeps the engine compatible with OTLP collectors, managed observability services, and application-specific sampling.
+`pgtask` uses the global OpenTelemetry providers. It does not select an exporter or telemetry backend. This keeps the engine compatible with OTLP collectors, managed observability services, and application-specific sampling. In the Python SDK, the native module bridges the engine's spans and metrics into Python's active `opentelemetry.trace` and `opentelemetry.metrics` providers automatically, so Logfire, OTLP, and other Python exporters work without extra Rust configuration.
 
 Set `service.name`, `service.version`, `deployment.environment`, and a unique `service.instance.id` on the OpenTelemetry resource before you start a worker. Configure your tracer and meter providers before constructing `Worker`, and shut them down when the process exits.
 

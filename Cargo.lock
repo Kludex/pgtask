@@ -1287,6 +1287,7 @@ dependencies = [
 name = "pgtask-python"
 version = "0.1.0"
 dependencies = [
+ "opentelemetry",
  "pgtask",
  "pyo3",
  "pyo3-async-runtimes",
@@ -1297,6 +1298,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "uuid",
 ]
 

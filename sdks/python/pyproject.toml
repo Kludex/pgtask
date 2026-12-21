@@ -26,6 +26,7 @@ dev = [
   "anyio>=4.10",
   "maturin>=1.10,<2.0",
   "mypy>=1.17",
+  "opentelemetry-sdk>=1.30",
   "pytest>=8.4",
   "pytest-cov>=6.2",
   "psycopg[binary]>=3.2",
