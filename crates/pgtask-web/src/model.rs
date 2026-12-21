@@ -3,6 +3,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 const PAGE_SIZE: usize = 100;
+const CHECKPOINT_PREVIEW_STORED_BYTES: i32 = 65_536;
+pub const CHECKPOINT_PREVIEW_CHARS: usize = 4_096;
 
 pub struct Page<T, C> {
     pub items: Vec<T>,
@@ -138,7 +140,8 @@ pub struct Attempt {
 pub struct Checkpoint {
     pub step_name: String,
     pub occurrence: i32,
-    pub value: String,
+    pub value: Option<String>,
+    pub stored_bytes: i64,
     pub created_at: OffsetDateTime,
 }
 
@@ -215,10 +218,14 @@ impl TaskDetail {
             .bind(task_id)
             .fetch_all(pool),
             sqlx::query_as(
-                "SELECT step_name, occurrence, value::text AS value, created_at \
+                "SELECT step_name, occurrence, \
+                 CASE WHEN pg_column_size(value) <= $2 THEN left(value::text, $3) END AS value, \
+                 pg_column_size(value)::bigint AS stored_bytes, created_at \
                  FROM pgtask.checkpoint_view WHERE task_id = $1 ORDER BY created_at"
             )
             .bind(task_id)
+            .bind(CHECKPOINT_PREVIEW_STORED_BYTES)
+            .bind(i32::try_from(CHECKPOINT_PREVIEW_CHARS + 1).expect("preview limit fits in i32"))
             .fetch_all(pool),
             sqlx::query_as(
                 "SELECT signal_name, occurrence, value::text AS value, created_at \
