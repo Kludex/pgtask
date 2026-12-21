@@ -940,6 +940,73 @@ async def test_step_on_rolls_back_to_the_savepoint_on_failure_or_a_lost_race() -
 
 
 @pytest.mark.anyio
+async def test_step_on_treats_postgres_program_and_stack_limits_as_non_retryable() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    suffix = os.urandom(8).hex()
+    registry = TaskRegistry(f"python-step-limit-{suffix}")
+    program_step = f"limit-{suffix}-program"
+    stack_step = f"limit-{suffix}-stack"
+    fn_name = f"pgtask.reject_limit_{suffix}"
+    trigger_name = f"reject_limit_{suffix}"
+
+    @registry.task("step.limit", retry_delay=0.001)
+    async def check_limits(task: Task, payload: None) -> list[str]:
+        async with await AsyncConnection.connect(database_url, autocommit=True) as connection:
+
+            async def write_program() -> str:
+                await connection.execute("INSERT INTO writes VALUES ('program')")
+                return "x"
+
+            async def write_stack() -> str:
+                await connection.execute("INSERT INTO writes VALUES ('stack')")
+                return "x"
+
+            async with connection.transaction():
+                await connection.execute("CREATE TEMP TABLE writes (label text)")
+                await connection.execute("INSERT INTO writes VALUES ('kept')")
+                with pytest.raises(pgtask.NonRetryableError, match="268435455 bytes"):
+                    await task.step_on(connection, program_step, write_program)
+                with pytest.raises(pgtask.NonRetryableError, match="stack depth limit exceeded"):
+                    await task.step_on(connection, stack_step, write_stack)
+            rows = await (await connection.execute("SELECT label FROM writes")).fetchall()
+            return [row[0] for row in rows]
+
+    async with await AsyncConnection.connect(database_url, autocommit=True) as admin:
+        await admin.execute(
+            f"""
+            CREATE FUNCTION {fn_name}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.step_name = '{program_step}' THEN
+                    RAISE EXCEPTION 'total size of jsonb object elements exceeds the maximum of 268435455 bytes'
+                        USING ERRCODE = '54000';
+                ELSIF NEW.step_name = '{stack_step}' THEN
+                    RAISE EXCEPTION 'stack depth limit exceeded'
+                        USING ERRCODE = '54001';
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+            CREATE TRIGGER {trigger_name}
+                BEFORE INSERT ON pgtask.checkpoints
+                FOR EACH ROW EXECUTE FUNCTION {fn_name}();
+            """
+        )
+        worker = Worker(database_url, registry)
+        running = asyncio.create_task(worker.run())
+        try:
+            handle = await client.enqueue(check_limits.request(None))
+            result = await handle.result(timeout=5)
+            assert result is not None and result.result == ["kept"]
+        finally:
+            worker.shutdown()
+            await running
+            await admin.execute(f"DROP TRIGGER IF EXISTS {trigger_name} ON pgtask.checkpoints")
+            await admin.execute(f"DROP FUNCTION IF EXISTS {fn_name}()")
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("isolation", [IsolationLevel.REPEATABLE_READ, IsolationLevel.SERIALIZABLE])
 async def test_step_on_replays_after_retrying_a_serialization_failure(isolation: IsolationLevel) -> None:
     database_url = os.environ["PGTASK_DATABASE_URL"]

@@ -352,6 +352,7 @@ class Task:
         before returning from the handler or making another durable call.
         """
         from psycopg import DataError, IntegrityError, Rollback
+        from psycopg.errors import ProgramLimitExceeded, StatementTooComplex
         from psycopg.pq import TransactionStatus
         from psycopg.rows import tuple_row
 
@@ -383,7 +384,7 @@ class Task:
                     "SELECT created, value::text FROM pgtask.try_commit_checkpoint(%s, %s, %s, %s, %s, %s::jsonb)",
                     (self.id, self.attempt, lease, name, occurrence, encoded),
                 )
-            except (DataError, IntegrityError) as error:
+            except (DataError, IntegrityError, ProgramLimitExceeded, StatementTooComplex) as error:
                 raise _native.NonRetryableError(str(error)) from error
             row = await cursor.fetchone()
             if row is None:

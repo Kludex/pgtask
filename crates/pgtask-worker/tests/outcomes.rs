@@ -470,6 +470,142 @@ async fn a_child_postgres_rejects_fails_its_parent_without_running_it_again() {
     }
 }
 
+async fn install_jsonb_limit_triggers(store: &Store) {
+    // Stand in for PostgreSQL's 256 MiB jsonb limit (54000) and stack depth limit (54001) without allocating 256 MiB.
+    sqlx::raw_sql(
+        r"
+        CREATE FUNCTION pgtask.reject_jsonb_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            candidate jsonb;
+        BEGIN
+            IF TG_TABLE_NAME = 'checkpoints' THEN
+                candidate := NEW.value;
+            ELSE
+                candidate := COALESCE(NEW.result, NEW.payload);
+            END IF;
+            IF candidate = to_jsonb('program-limit'::text) THEN
+                RAISE EXCEPTION 'total size of jsonb object elements exceeds the maximum of 268435455 bytes'
+                    USING ERRCODE = '54000';
+            ELSIF candidate = to_jsonb('stack-limit'::text) THEN
+                RAISE EXCEPTION 'stack depth limit exceeded'
+                    USING ERRCODE = '54001';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER reject_checkpoint_limit
+            BEFORE INSERT ON pgtask.checkpoints
+            FOR EACH ROW EXECUTE FUNCTION pgtask.reject_jsonb_limit();
+        CREATE TRIGGER reject_task_limit
+            BEFORE INSERT OR UPDATE ON pgtask.tasks
+            FOR EACH ROW EXECUTE FUNCTION pgtask.reject_jsonb_limit();
+        ",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn program_limit_and_stack_depth_rejections_fail_without_retry() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let (store, maintenance, database_name) = isolated_store(&database_url).await;
+    install_jsonb_limit_triggers(&store).await;
+
+    let queue_name = QueueName::new(format!("outcomes-limit-{}", Uuid::new_v4().simple())).unwrap();
+    let retry = RetryPolicy::Fixed {
+        delay: Duration::from_millis(10),
+    };
+    let mut registry = HandlerRegistry::new();
+    let mut runs = HashMap::new();
+
+    for (name, sentinel) in [
+        ("checkpoint-54000", "program-limit"),
+        ("checkpoint-54001", "stack-limit"),
+    ] {
+        let counter = Arc::new(AtomicUsize::new(0));
+        runs.insert(name, Arc::clone(&counter));
+        registry.register_durable(
+            TaskName::new(name).unwrap(),
+            HandlerVersion::default(),
+            retry,
+            move |_, ctx| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    ctx.step(&StepName::new("fetch").unwrap(), 0, || async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!(sentinel))
+                    })
+                    .await?;
+                    Ok(json!("done"))
+                }
+            },
+        );
+    }
+
+    for (name, sentinel) in [("spawn-54000", "program-limit"), ("spawn-54001", "stack-limit")] {
+        let counter = Arc::new(AtomicUsize::new(0));
+        runs.insert(name, Arc::clone(&counter));
+        let child_queue = queue_name.clone();
+        registry.register_durable(
+            TaskName::new(name).unwrap(),
+            HandlerVersion::default(),
+            retry,
+            move |_, ctx| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut child = EnqueueRequest::new(TaskName::new("child").unwrap(), json!(sentinel));
+                child.queue_name = child_queue.clone();
+                async move {
+                    let child_id = ctx.spawn(&StepName::new("spawn").unwrap(), 0, &child).await?;
+                    Ok(json!(child_id.to_string()))
+                }
+            },
+        );
+    }
+
+    let result_counter = Arc::new(AtomicUsize::new(0));
+    runs.insert("result-54000", Arc::clone(&result_counter));
+    registry.register_durable(
+        TaskName::new("result-54000").unwrap(),
+        HandlerVersion::default(),
+        retry,
+        move |_, _| {
+            result_counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(json!("program-limit")) }
+        },
+    );
+
+    let finished = Scenario {
+        queue_name,
+        registry,
+        runs,
+    }
+    .run(&store)
+    .await;
+
+    for (name, kind, reason) in [
+        ("checkpoint-54000", "checkpoint_rejected", "268435455 bytes"),
+        ("checkpoint-54001", "checkpoint_rejected", "stack depth limit exceeded"),
+        ("spawn-54000", "child_spawn_rejected", "268435455 bytes"),
+        ("spawn-54001", "child_spawn_rejected", "stack depth limit exceeded"),
+    ] {
+        assert_spawn_failure(&finished[name], kind, 1, reason);
+    }
+
+    let (result_task, result_runs) = &finished["result-54000"];
+    assert_eq!(
+        (result_task.state, result_task.failed_attempts, *result_runs),
+        (TaskState::Failed, 1, 1)
+    );
+    let result_error = result_task.error.as_ref().unwrap();
+    assert_eq!(result_error["type"], "result_rejected");
+    assert!(result_error["message"].as_str().unwrap().contains("268435455 bytes"));
+
+    drop_isolated_store(store, &maintenance, &database_name).await;
+}
+
 /// A queue that is already full refuses a child for now, which is not a rejected value.
 async fn full_queue(store: &Store) -> QueueName {
     let queue_name = QueueName::new(format!("outcomes-full-{}", Uuid::new_v4().simple())).unwrap();
