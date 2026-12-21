@@ -14,7 +14,7 @@ use pgtask::{
         ScheduleConfig, ScheduleDefinition, ScheduleId, ScheduleName, SignalName, StepName, Task, TaskId, TaskName,
         TaskResult,
     },
-    postgres::{PostgresError, Store, StoreConfig, TaskChanges, TaskResultWait},
+    postgres::{CheckpointCursor, PostgresError, Store, StoreConfig, TaskChanges, TaskResultWait},
     worker::{HandlerError, HandlerRegistry, TaskContext, Worker, WorkerConfig},
 };
 use pyo3::{
@@ -321,18 +321,27 @@ impl PythonClient {
         })
     }
 
-    fn task_snapshot<'py>(&self, py: Python<'py>, task_id: &str) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (task_id, through = None, seen = 0))]
+    fn task_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        task_id: &str,
+        through: Option<&str>,
+        seen: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let store = self.store.clone();
         let task_id = task_id.parse().map_err(value_error)?;
+        let cursor = through
+            .map(|value| OffsetDateTime::parse(value, &Rfc3339).map_err(value_error))
+            .transpose()?
+            .map(|through| CheckpointCursor { through, seen });
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Read the result first. A finished task writes no more checkpoints, so a snapshot that
-            // reports the task as finished always carries all of them.
-            let Some(result) = store.task_result(task_id).await.map_err(runtime_error)? else {
+            let Some(snapshot) = store.task_snapshot(task_id, cursor).await.map_err(runtime_error)? else {
                 return result_to_python(None);
             };
-            let checkpoints = store.task_checkpoints(task_id).await.map_err(runtime_error)?;
-            let mut value = serde_json::to_value(result).map_err(runtime_error)?;
-            value["checkpoints"] = serde_json::to_value(checkpoints).map_err(runtime_error)?;
+            let mut value = serde_json::to_value(snapshot.result).map_err(runtime_error)?;
+            value["checkpoints"] = serde_json::to_value(snapshot.checkpoints).map_err(runtime_error)?;
+            value["reset"] = Value::Bool(snapshot.reset);
             Python::attach(|py| pythonize(py, &value).map(Bound::unbind).map_err(value_error))
         })
     }

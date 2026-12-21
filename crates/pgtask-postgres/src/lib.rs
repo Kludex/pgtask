@@ -7,7 +7,7 @@ pub use pgtask_core::{
     StorageProtocolRange,
 };
 pub use store::{
-    LeaseRenewals, Notification, PostgresError, QueueDemand, QueueDemandSample, ReadyListener, ResultWait,
-    ResultWaitRequest, SignalWait, SignalWaitRequest, SpawnRequest, Store, StoreConfig, TaskChanges, TaskCompletion,
-    TaskFailure, TaskResultWait,
+    CheckpointCursor, LeaseRenewals, Notification, PostgresError, QueueDemand, QueueDemandSample, ReadyListener,
+    ResultWait, ResultWaitRequest, SignalWait, SignalWaitRequest, SpawnRequest, Store, StoreConfig, TaskChanges,
+    TaskCompletion, TaskFailure, TaskResultWait, TaskSnapshot,
 };
