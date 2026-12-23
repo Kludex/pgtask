@@ -579,3 +579,101 @@ async fn concurrency_limits_track_running_counts_per_queue_escape_html_and_pagin
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn large_checkpoint_values_are_truncated_or_omitted_on_task_detail() {
+    let Ok(database_url) = std::env::var("PGTASK_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let suffix = Uuid::new_v4();
+    let queue_name = QueueName::new(format!("web-large-cp-{suffix}")).unwrap();
+    let task_name = TaskName::new(format!("web-large-cp-task-{suffix}")).unwrap();
+    let mut request = EnqueueRequest::new(task_name.clone(), json!({}));
+    request.queue_name = queue_name.clone();
+    let task_id = store.enqueue(&request).await.unwrap().task_id;
+    let task = store
+        .claim(
+            &queue_name,
+            WorkerId::new(),
+            &[(task_name, HandlerVersion::default())],
+            1,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let lease = task.lease_token.unwrap();
+
+    // Small value: rendered in full.
+    store
+        .commit_checkpoint(
+            task_id,
+            task.attempt,
+            lease,
+            &StepName::new("small").unwrap(),
+            0,
+            &json!({"ok": true}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Compressible value over 4096 chars (stored_bytes <= 64 KiB): truncated preview.
+    let repeated = "x".repeat(10_000);
+    store
+        .commit_checkpoint(
+            task_id,
+            task.attempt,
+            lease,
+            &StepName::new("truncated").unwrap(),
+            0,
+            &json!(repeated),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Incompressible value over 64 KiB stored on disk: omitted without detoasting.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut incompressible = String::with_capacity(150_000);
+    for _ in 0..150_000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let ch = b'!' + u8::try_from(state % 90).unwrap();
+        let ch = if matches!(ch, b'"' | b'\\') { b'~' } else { ch };
+        incompressible.push(char::from(ch));
+    }
+    let sentinel = &incompressible[..32];
+    store
+        .commit_checkpoint(
+            task_id,
+            task.attempt,
+            lease,
+            &StepName::new("omitted").unwrap(),
+            0,
+            &json!(incompressible),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let app = application(store.pool().clone());
+    let (status, page) = response(&app, &format!("/tasks/{}", task_id.as_uuid())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"{"ok": true}"#));
+    assert!(page.contains("Truncated preview (first 4096 characters;"));
+    assert!(page.contains('…'));
+    assert!(!page.contains(&"x".repeat(5_000)));
+    assert!(page.contains("Value omitted ("));
+    assert!(page.contains("bytes stored)"));
+    assert!(!page.contains(sentinel));
+    assert!(
+        page.len() < 20_000,
+        "unexpectedly large task page: {} bytes",
+        page.len()
+    );
+}
