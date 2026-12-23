@@ -1461,9 +1461,39 @@ async fn sample_queue_demand(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{future::ready, time::Duration};
 
-    use super::schedule_error_backoff;
+    use pgtask_postgres::PostgresError;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{MAX_RETENTION_DRAIN_BATCHES, drain_retention, schedule_error_backoff};
+
+    #[tokio::test]
+    async fn retention_stops_at_the_batch_budget_with_more_rows_remaining() {
+        let mut calls = 0;
+        let limit = 10;
+        let finished = drain_retention(&CancellationToken::new(), "expired tasks", limit, || {
+            calls += 1;
+            ready(Ok(u64::from(limit)))
+        })
+        .await;
+
+        assert!(finished);
+        assert_eq!(calls, MAX_RETENTION_DRAIN_BATCHES);
+    }
+
+    #[tokio::test]
+    async fn retention_stops_the_current_drain_after_a_database_error() {
+        let mut calls = 0;
+        let finished = drain_retention(&CancellationToken::new(), "expired tasks", 10, || {
+            calls += 1;
+            ready(Err(PostgresError::Database(sqlx::Error::PoolClosed)))
+        })
+        .await;
+
+        assert!(finished);
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn schedule_error_backoff_doubles_to_the_cap_and_resets_after_success() {

@@ -138,6 +138,7 @@ asyncio.run(main())
 
 The first update is the task's current snapshot. Each later update differs from the one before it. The loop ends after
 the update in which the task has finished, so you write no stop condition. It ends at once when the task does not exist.
+In both cases, the iterator releases its notification subscription and checkpoint cache.
 
 A `TaskUpdate` carries the `state`, every `Checkpoint` recorded so far, oldest first, and the same `result`, `error`,
 and `completed_at` that `inspect` returns. A `Checkpoint` has a `step_name`, an `occurrence`, a `value`, and a
