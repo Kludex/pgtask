@@ -768,18 +768,26 @@ class _TaskUpdates(Generic[ResultT]):
         self._task_id = task_id
         self._changes: _native.TaskChanges | None = None
         self._checkpoints: list[Checkpoint] = []
-        self._last: tuple[TaskState, tuple[Checkpoint, ...], ResultT | None, JSONValue, datetime | None] | None = None
+        self._last: tuple[TaskState, tuple[Checkpoint, ...], ResultT | None, JSONValue] | None = None
         self._stale = True
         self._finished = False
 
     def __aiter__(self) -> _TaskUpdates[ResultT]:
         return self
 
+    def _finish(self) -> None:
+        self._finished = True
+        self._changes = None
+        self._checkpoints.clear()
+        self._last = None
+
     async def __anext__(self) -> TaskUpdate[ResultT]:
+        if self._finished:
+            raise StopAsyncIteration
         if self._changes is None:
             # Subscribe before the first read, so no change is lost in between.
             self._changes = await self._native.task_changes(self._task_id)
-        while not self._finished:
+        while True:
             if not self._stale:
                 # Set before waiting: a cancelled wait may have consumed a wakeup.
                 self._stale = True
@@ -788,8 +796,8 @@ class _TaskUpdates(Generic[ResultT]):
             value = await self._native.task_snapshot(self._task_id, through, len(self._checkpoints))
             self._stale = False
             if value is None:
-                self._finished = True
-                break
+                self._finish()
+                raise StopAsyncIteration
             fetched = [
                 Checkpoint(
                     step_name=str(checkpoint["step_name"]),
@@ -804,9 +812,10 @@ class _TaskUpdates(Generic[ResultT]):
             else:
                 self._checkpoints.extend(fetched)
             update: TaskUpdate[ResultT] = TaskUpdate.from_native(value, list(self._checkpoints))
-            self._finished = update.completed_at is not None
-            snapshot = (update.state, tuple(self._checkpoints), update.result, update.error, update.completed_at)
+            if update.completed_at is not None:
+                self._finish()
+                return update
+            snapshot = (update.state, tuple(self._checkpoints), update.result, update.error)
             if snapshot != self._last:
                 self._last = snapshot
                 return update
-        raise StopAsyncIteration
