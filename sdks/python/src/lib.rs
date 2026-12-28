@@ -909,13 +909,18 @@ fn step_value(result: &Bound<'_, PyAny>) -> Result<Value, HandlerError> {
 #[pyfunction]
 fn encode_step_value(result: &Bound<'_, PyAny>) -> PyResult<String> {
     let value = step_value(result).map_err(|error| handler_error(&error))?;
-    serde_json::to_string(&value).map_err(value_error)
+    result
+        .py()
+        .detach(move || serde_json::to_string(&value))
+        .map_err(value_error)
 }
 
 #[pyfunction]
 fn decode_step_value<'py>(py: Python<'py>, encoded: &str) -> PyResult<Bound<'py, PyAny>> {
-    let value: Value = serde_json::from_str(encoded).map_err(value_error)?;
-    pythonize(py, &value).map_err(value_error)
+    let value: Value = py.detach(|| serde_json::from_str(encoded)).map_err(value_error)?;
+    let result = pythonize(py, &value).map_err(value_error);
+    py.detach(move || drop(value));
+    result
 }
 
 fn parse_schedule_config(config: PythonScheduleConfig) -> PyResult<ScheduleConfig> {

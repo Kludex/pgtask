@@ -6,10 +6,11 @@ import json
 import os
 import traceback
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
+from threading import Event
 from typing import Any, cast
 
 import anyio
@@ -853,6 +854,44 @@ async def test_step_on_uses_the_same_json_as_step_even_with_custom_adapters() ->
         result = await handle.result(timeout=5)
         assert result is not None and result.result == numbers
         assert [c.value for c in (await anext(handle.watch())).checkpoints] == [numbers]
+    finally:
+        worker.shutdown()
+        await running
+
+
+@pytest.mark.anyio
+async def test_step_on_can_service_the_event_loop_while_encoding() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-step-codec-{uuid.uuid4()}")
+    loop = asyncio.get_running_loop()
+
+    @Sequence.register
+    class SequenceResult:
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, index: int) -> str:
+            processed = Event()
+            loop.call_soon_threadsafe(processed.set)
+            assert processed.wait(timeout=5), "encoding blocked the event loop"
+            return ("value",)[index]
+
+    @registry.task("step.codec", retry_delay=None)
+    async def save(task: Task, payload: None) -> bool:
+        async def write() -> SequenceResult:
+            return SequenceResult()
+
+        async with await AsyncConnection.connect(database_url) as connection, connection.transaction():
+            return (await task.step_on(connection, "sequence", write))[0] == "value"
+
+    handle = await client.enqueue(save.request(None))
+    worker = Worker(database_url, registry)
+    running = asyncio.create_task(worker.run())
+    try:
+        result = await handle.result(timeout=10)
+        assert result is not None and result.result is True
     finally:
         worker.shutdown()
         await running

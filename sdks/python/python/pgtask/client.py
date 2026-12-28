@@ -367,7 +367,7 @@ class Task:
             )
             saved = await cursor.fetchone()
             if saved is not None:
-                return cast(StepT, _native.decode_step_value(saved[0]))
+                return cast(StepT, await asyncio.to_thread(_native.decode_step_value, saved[0]))
 
             try:
                 result = await operation()
@@ -378,7 +378,8 @@ class Task:
                 # Psycopg tests the exception's truth value. Force rollback even for a falsey error.
                 operation_error = error
                 raise Rollback(step) from error
-            encoded = _native.encode_step_value(result)
+            encoded = await asyncio.to_thread(_native.encode_step_value, result)
+            del result
             try:
                 await cursor.execute(
                     "SELECT created, value::text FROM pgtask.try_commit_checkpoint(%s, %s, %s, %s, %s, %s::jsonb)",
@@ -386,11 +387,12 @@ class Task:
                 )
             except (DataError, IntegrityError, ProgramLimitExceeded, StatementTooComplex) as error:
                 raise _native.NonRetryableError(str(error)) from error
+            del encoded
             row = await cursor.fetchone()
             if row is None:
                 raise RuntimeError("task lease is no longer active")
             created, stored = row
-            value = _native.decode_step_value(stored)
+            value = await asyncio.to_thread(_native.decode_step_value, stored)
             if not created:
                 # Another writer won after the read. Discard our writes even if both results are equal.
                 raise Rollback(step)
