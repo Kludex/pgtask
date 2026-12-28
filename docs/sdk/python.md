@@ -336,7 +336,9 @@ async def count_download(task: Task, report_id: str) -> int:
 Apply migration `0022` first. Use an open Psycopg transaction on the worker's database with the worker grants
 and permission to write the application data. Put all the writes to protect inside the callback on that connection.
 Only the JSON result goes into the checkpoint. It uses the same JSON conversion, 1 MiB limit and `occurrence`
-rules as `step`, regardless of the connection's custom JSON adapters.
+rules as `step`, regardless of the connection's custom JSON adapters. The callback runs on your event loop,
+but `step_on` reads its result on a separate thread. If another coroutine might mutate the result, return a
+private copy instead. Custom containers must also support reads outside the event loop.
 
 `step_on` uses a savepoint to roll back the callback's writes if the operation fails, the lease is lost, or
 another call wins the same checkpoint. The caller owns the outer transaction. Rolling that back also discards

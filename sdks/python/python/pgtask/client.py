@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
@@ -24,6 +25,9 @@ PayloadT = TypeVar("PayloadT")
 ResultT = TypeVar("ResultT")
 StepT = TypeVar("StepT")
 TaskHandler: TypeAlias = Callable[["Task", PayloadT], Awaitable[ResultT]]
+
+# The default executor may be waiting on locks held by the checkpoint transaction.
+_CHECKPOINT_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pgtask-checkpoint")
 
 
 class ExponentialBackoff(TypedDict, total=False):
@@ -61,6 +65,11 @@ class EnqueueRequest(Generic[ResultT]):
     headers: dict[str, JSONValue] = field(default_factory=dict)
     concurrency_key: str | None = None
     concurrency_limit: int | None = None
+
+
+def _submit_checkpoint_codec(codec: Callable[[PayloadT], ResultT], value: PayloadT) -> asyncio.Future[ResultT]:
+    context = copy_context()
+    return asyncio.get_running_loop().run_in_executor(_CHECKPOINT_EXECUTOR, context.run, codec, value)
 
 
 def _parse_datetime(value: str) -> datetime:
@@ -348,6 +357,7 @@ class Task:
     ) -> StepT:
         """Checkpoint a short database operation in the caller's open Psycopg transaction.
 
+        Return a result that can be read from another thread without concurrent mutation.
         Write through the same connection inside operation. Commit promptly after this call,
         before returning from the handler or making another durable call.
         """
@@ -367,7 +377,7 @@ class Task:
             )
             saved = await cursor.fetchone()
             if saved is not None:
-                return cast(StepT, _native.decode_step_value(saved[0]))
+                return cast(StepT, await _submit_checkpoint_codec(_native.decode_step_value, saved[0]))
 
             try:
                 result = await operation()
@@ -378,7 +388,8 @@ class Task:
                 # Psycopg tests the exception's truth value. Force rollback even for a falsey error.
                 operation_error = error
                 raise Rollback(step) from error
-            encoded = _native.encode_step_value(result)
+            encoded = await _submit_checkpoint_codec(_native.encode_step_value, result)
+            del result
             try:
                 await cursor.execute(
                     "SELECT created, value::text FROM pgtask.try_commit_checkpoint(%s, %s, %s, %s, %s, %s::jsonb)",
@@ -386,11 +397,12 @@ class Task:
                 )
             except (DataError, IntegrityError, ProgramLimitExceeded, StatementTooComplex) as error:
                 raise _native.NonRetryableError(str(error)) from error
+            del encoded
             row = await cursor.fetchone()
             if row is None:
                 raise RuntimeError("task lease is no longer active")
             created, stored = row
-            value = _native.decode_step_value(stored)
+            value = await _submit_checkpoint_codec(_native.decode_step_value, stored)
             if not created:
                 # Another writer won after the read. Discard our writes even if both results are equal.
                 raise Rollback(step)
