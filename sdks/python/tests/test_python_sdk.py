@@ -7,6 +7,7 @@ import os
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
@@ -39,6 +40,8 @@ from pgtask import (
     Worker,
 )
 from psycopg import AsyncConnection, IsolationLevel
+from psycopg.abc import Buffer
+from psycopg.adapt import Loader
 from psycopg.errors import SerializationFailure
 from psycopg.types.json import set_json_dumps, set_json_loads
 
@@ -860,12 +863,13 @@ async def test_step_on_uses_the_same_json_as_step_even_with_custom_adapters() ->
 
 
 @pytest.mark.anyio
-async def test_step_on_can_service_the_event_loop_while_encoding() -> None:
+async def test_step_on_services_the_loop_even_when_the_default_executor_is_busy() -> None:
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
     database_url = os.environ["PGTASK_DATABASE_URL"]
     client = await Client.connect(database_url)
     await client.migrate()
     registry = TaskRegistry(f"python-step-codec-{uuid.uuid4()}")
-    loop = asyncio.get_running_loop()
 
     @Sequence.register
     class SequenceResult:
@@ -873,6 +877,7 @@ async def test_step_on_can_service_the_event_loop_while_encoding() -> None:
             return 1
 
         def __getitem__(self, index: int) -> str:
+            assert pgtask.get_current_task() is not None
             processed = Event()
             loop.call_soon_threadsafe(processed.set)
             assert processed.wait(timeout=5), "encoding blocked the event loop"
@@ -884,7 +889,15 @@ async def test_step_on_can_service_the_event_loop_while_encoding() -> None:
             return SequenceResult()
 
         async with await AsyncConnection.connect(database_url) as connection, connection.transaction():
-            return (await task.step_on(connection, "sequence", write))[0] == "value"
+            release = Event()
+            occupied = loop.run_in_executor(None, release.wait)
+            try:
+                first = await asyncio.wait_for(task.step_on(connection, "sequence", write), timeout=3)
+                replay = await asyncio.wait_for(task.step_on(connection, "sequence", write), timeout=3)
+                return first[0] == replay[0] == "value"
+            finally:
+                release.set()
+                await occupied
 
     handle = await client.enqueue(save.request(None))
     worker = Worker(database_url, registry)
@@ -892,6 +905,51 @@ async def test_step_on_can_service_the_event_loop_while_encoding() -> None:
     try:
         result = await handle.result(timeout=10)
         assert result is not None and result.result is True
+    finally:
+        worker.shutdown()
+        await running
+
+
+@pytest.mark.anyio
+async def test_step_on_cancellation_while_decoding_rolls_back_only_the_step() -> None:
+    database_url = os.environ["PGTASK_DATABASE_URL"]
+    client = await Client.connect(database_url)
+    await client.migrate()
+    registry = TaskRegistry(f"python-step-decode-{uuid.uuid4()}")
+
+    class CancelOnCheckpointResult(Loader):
+        def load(self, data: Buffer) -> str:
+            value = bytes(data).decode()
+            assert value == '"checkpoint"'
+            current = asyncio.current_task()
+            assert current is not None
+            asyncio.get_running_loop().call_soon(current.cancel)
+            return value
+
+    @registry.task("step.cancel-decode", retry_delay=None)
+    async def save(task: Task, payload: None) -> int:
+        async with await AsyncConnection.connect(database_url, autocommit=True) as connection:
+            connection.adapters.register_loader("text", CancelOnCheckpointResult)
+
+            async def write() -> str:
+                await connection.execute("INSERT INTO writes VALUES (2)")
+                return "checkpoint"
+
+            async with connection.transaction():
+                await connection.execute("CREATE TEMP TABLE writes AS SELECT 1 AS n")
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.create_task(task.step_on(connection, "write", write))
+            row = await (await connection.execute("SELECT sum(n) FROM writes")).fetchone()
+            assert row is not None
+            return int(row[0])
+
+    handle = await client.enqueue(save.request(None))
+    worker = Worker(database_url, registry)
+    running = asyncio.create_task(worker.run())
+    try:
+        result = await handle.result(timeout=5)
+        assert result is not None and result.result == 1
+        assert (await anext(handle.watch())).checkpoints == []
     finally:
         worker.shutdown()
         await running
