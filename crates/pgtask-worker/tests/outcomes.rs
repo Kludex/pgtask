@@ -15,7 +15,7 @@ use pgtask_core::{
     EnqueueRequest, HandlerVersion, QueueConfig, QueueName, RetryPolicy, StepName, Task, TaskId, TaskName, TaskState,
 };
 use pgtask_postgres::Store;
-use pgtask_worker::{HandlerError, HandlerRegistry, Worker, WorkerConfig};
+use pgtask_worker::{HandlerError, HandlerRegistry, TaskContext, Worker, WorkerConfig};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgConnectOptions};
 use tokio::sync::Barrier;
@@ -299,6 +299,15 @@ async fn a_lone_unstorable_outcome_records_why_instead_of_expiring() {
     }
 }
 
+async fn fetch_step(context: &TaskContext, runs: Arc<AtomicUsize>, value: Value) -> Result<Value, HandlerError> {
+    context
+        .step(&StepName::new("fetch").unwrap(), 0, || async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(value)
+        })
+        .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_postgres_cannot_store_fails_the_task_without_repeating_the_step() {
     let Some(database_url) = database_url() else {
@@ -328,12 +337,7 @@ async fn a_checkpoint_postgres_cannot_store_fails_the_task_without_repeating_the
                     let step_runs = Arc::clone(&step_runs);
                     let value = value.clone();
                     async move {
-                        context
-                            .step(&StepName::new("fetch").unwrap(), 0, || async move {
-                                step_runs.fetch_add(1, Ordering::SeqCst);
-                                Ok(value)
-                            })
-                            .await?;
+                        fetch_step(&context, step_runs, value).await?;
                         Ok(json!("done"))
                     }
                 }
@@ -406,11 +410,7 @@ async fn a_checkpoint_that_times_out_behind_recovery_can_retry() {
             let admin = admin.clone();
             let step_runs = Arc::clone(&step_runs);
             async move {
-                let step = StepName::new("fetch").unwrap();
-                let fetch = context.step(&step, 0, || async move {
-                    step_runs.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!(task.attempt))
-                });
+                let fetch = fetch_step(&context, step_runs, json!(task.attempt));
                 if task.attempt > 1 {
                     return fetch.await;
                 }
