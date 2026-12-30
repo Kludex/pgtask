@@ -825,6 +825,112 @@ async fn result_wait_timeout_wakes_the_parent_and_cancels_the_child_tree() {
 }
 
 #[tokio::test]
+async fn retention_keeps_a_completed_child_until_its_parent_finishes() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let suffix = Uuid::new_v4();
+    let mut parent_request = EnqueueRequest::new(TaskName::new("parent").unwrap(), json!({}));
+    parent_request.queue_name = QueueName::new(format!("parent-{suffix}")).unwrap();
+    let mut child_request = EnqueueRequest::new(TaskName::new("child").unwrap(), json!({}));
+    child_request.queue_name = QueueName::new(format!("child-{suffix}")).unwrap();
+    let mut queue = QueueConfig::new(child_request.queue_name.clone());
+    queue.terminal_retention = Duration::ZERO;
+    queue.idempotency_retention = Duration::ZERO;
+    store.put_queue(&queue).await.unwrap();
+
+    let claim_parent = || claim_one(&store, &parent_request.queue_name, &parent_request.task_name);
+    store.enqueue(&parent_request).await.unwrap();
+    let parent = claim_parent().await;
+    let launch = StepName::new("launch").unwrap();
+    let spawn = |task: &Task| SpawnRequest {
+        parent_task_id: task.id,
+        parent_attempt: task.attempt,
+        parent_lease_token: task.lease_token.unwrap(),
+        step_name: &launch,
+        occurrence: 0,
+        task: &child_request,
+    };
+    let child_id = store.spawn_task(spawn(&parent)).await.unwrap().unwrap().task_id;
+    let child = claim_one(&store, &queue.name, &child_request.task_name).await;
+    assert_eq!(child.id, child_id);
+    assert!(
+        store
+            .complete(child.id, child.attempt, child.lease_token.unwrap(), Some(&json!(42)))
+            .await
+            .unwrap()
+    );
+
+    // The parent still needs the child even if the spawn's idempotency key has expired.
+    assert_eq!(store.delete_expired_idempotency_keys(&queue.name, 1).await.unwrap(), 1);
+    assert_eq!(store.delete_expired_terminal(&queue.name, 1).await.unwrap(), 0);
+    let collect = StepName::new("collect").unwrap();
+    let wait = |task: &Task| ResultWaitRequest {
+        task_id: task.id,
+        attempt: task.attempt,
+        lease_token: task.lease_token.unwrap(),
+        step_name: &collect,
+        occurrence: 0,
+        result_task_id: child_id,
+        timeout: None,
+    };
+    let expected = Some(ResultWait::Ready(
+        json!({"state": "succeeded", "result": 42, "error": null}),
+    ));
+    assert_eq!(store.wait_for_result(wait(&parent)).await.unwrap(), expected);
+
+    let signal = SignalName::new("go").unwrap();
+    assert_eq!(
+        store
+            .wait_for_signal(SignalWaitRequest {
+                task_id: parent.id,
+                attempt: parent.attempt,
+                lease_token: parent.lease_token.unwrap(),
+                step_name: &StepName::new("pause").unwrap(),
+                occurrence: 0,
+                signal_name: &signal,
+                signal_occurrence: 0,
+                timeout: None,
+            })
+            .await
+            .unwrap(),
+        Some(SignalWait::Waiting)
+    );
+
+    // A protected child must not consume the only slot in the batch.
+    let unrelated = store.enqueue(&child_request).await.unwrap().task_id;
+    assert!(store.cancel(unrelated).await.unwrap());
+    assert_eq!(store.delete_expired_terminal(&queue.name, 1).await.unwrap(), 1);
+    assert!(store.get_task(unrelated).await.unwrap().is_none());
+    assert_eq!(store.delete_expired_terminal(&queue.name, 1).await.unwrap(), 0);
+    assert_eq!(
+        store.get_task(child_id).await.unwrap().unwrap().parent_task_id,
+        Some(parent.id)
+    );
+
+    store.emit_signal(parent.id, &signal, 0, &json!(true)).await.unwrap();
+    assert_eq!(store.delete_expired_terminal(&queue.name, 1).await.unwrap(), 0);
+    let resumed = claim_parent().await;
+    let replay = store.spawn_task(spawn(&resumed)).await.unwrap().unwrap();
+    assert_eq!(replay.task_id, child_id);
+    assert!(!replay.created);
+    assert_eq!(store.wait_for_result(wait(&resumed)).await.unwrap(), expected);
+
+    assert!(
+        store
+            .complete(resumed.id, resumed.attempt, resumed.lease_token.unwrap(), None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.delete_expired_terminal(&queue.name, 1).await.unwrap(), 1);
+    assert!(store.get_task(child_id).await.unwrap().is_none());
+    assert!(store.get_task(parent.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn terminal_parent_cancels_descendants_and_retention_deletes_leaves_first() {
     let Some(database_url) = database_url() else {
         return;
