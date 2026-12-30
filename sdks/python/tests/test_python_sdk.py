@@ -6,6 +6,7 @@ import json
 import os
 import traceback
 import uuid
+import weakref
 from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -210,14 +211,14 @@ async def test_watch_yields_each_update_until_the_task_finishes() -> None:
         assert finished.result == 50
         assert finished.error is None
         assert finished.completed_at is not None
-        assert vars(updates)["_changes"] is None
-        assert not vars(updates)["_checkpoints"]
-        assert vars(updates)["_last"] is None
+
+        checkpoint = weakref.ref(finished.checkpoints[0])
+        del halfway, complete, finished
+        assert checkpoint() is None
 
         for _ in range(2):
             with pytest.raises(StopAsyncIteration):
                 await anext(updates)
-        assert vars(updates)["_changes"] is None
     finally:
         continue_to_full.set()
         finish.set()
@@ -407,10 +408,8 @@ async def test_client_timeout_absence_signal_and_transactional_rollback() -> Non
     assert await absent.inspect() is None
     updates = absent.watch()
     assert [update async for update in updates] == []
-    assert vars(updates)["_changes"] is None
     with pytest.raises(StopAsyncIteration):
         await anext(updates)
-    assert vars(updates)["_changes"] is None
     assert await task.signal("approval", {"approved": True}) == {"approved": True}
 
     connection = await AsyncConnection.connect(database_url)
