@@ -347,8 +347,9 @@ At PostgreSQL's default `READ COMMITTED` isolation level, a lost race returns th
 `SerializationFailure`, retry the entire outer transaction so it can see the committed checkpoint.
 
 Commit promptly. The checkpoint locks the running attempt until the transaction ends. Lease renewal can continue,
-but cancellation and recovery may have to wait. Keep other durable calls and network requests outside the
-transaction. PostgreSQL cannot roll back external effects such as an HTTP request.
+but cancellation may have to wait. From migration `0023`, lease recovery skips that task until a later pass.
+Keep other durable calls and network requests outside the transaction. PostgreSQL cannot roll back external
+effects such as an HTTP request.
 
 ## Reach the task from anywhere below the handler
 
