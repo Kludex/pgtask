@@ -131,7 +131,9 @@ async fn run_child(context: TaskContext) -> Result<Value, HandlerError> {
 
 `wait_for_result` only accepts a direct child of the current task. This ownership rule prevents result-wait cycles. It returns a checkpoint object containing `state`, `result`, and `error`, then releases the parent lease while the child runs. A database trigger commits the parent checkpoint and wakes its queue when the child succeeds, fails, or is cancelled.
 
-A result timeout returns a checkpoint with `state` set to `timeout`. It cancels the unfinished child and its descendants. When a parent succeeds, fails, or is cancelled, PostgreSQL cancels every unfinished descendant. Retention deletes terminal leaves before their parents, so an active workflow never loses its ownership chain.
+A result timeout returns a checkpoint with `state` set to `timeout`. It cancels the unfinished child and its descendants. When a parent succeeds, fails, or is cancelled, PostgreSQL cancels every unfinished descendant.
+
+Retention keeps a finished child while its parent is pending, running, or waiting, even across queues. Replaying `spawn` needs the child row to verify ownership. Once the parent finishes, cleanup deletes expired leaves before their parents.
 
 For a client that is not inside a task handler, use `Store::task_result` for inspection or `Store::wait_for_task_result` for notification-driven waiting. The latter checks current state first so finished tasks skip subscribing, then listens to the task's deterministic `pgtask_result_*` shard and rechecks state so completion cannot be lost between subscription and inspection.
 

@@ -237,6 +237,36 @@ async fn registration_reads_a_child_completion_that_commits_while_blocked() {
 }
 
 #[tokio::test]
+async fn retention_skips_a_child_while_its_parent_is_being_retried() {
+    let Some(store) = connect().await else { return };
+    let tasks = family(&store, 2).await;
+    let (parent, child) = (&tasks[0], &tasks[1]);
+    let mut queue = pgtask_core::QueueConfig::new(parent.queue_name.clone());
+    queue.terminal_retention = Duration::ZERO;
+    store.put_queue(&queue).await.unwrap();
+    assert!(store.cancel(parent.id).await.unwrap());
+
+    // Another session still sees a cancelled parent until this retry commits.
+    let mut retry = store.pool().begin().await.unwrap();
+    let retried: bool = sqlx::query_scalar("SELECT pgtask.admin_retry_task($1, 'ops')")
+        .bind(parent.id.as_uuid())
+        .fetch_one(&mut *retry)
+        .await
+        .unwrap();
+    assert!(retried);
+    let deleted = tokio::time::timeout(Duration::from_secs(5), store.delete_expired_terminal(&queue.name, 1))
+        .await
+        .expect("cleanup must not wait for the retry")
+        .unwrap();
+    assert_eq!(deleted, 0);
+    retry.commit().await.unwrap();
+    assert_eq!(
+        store.get_task(child.id).await.unwrap().unwrap().parent_task_id,
+        Some(parent.id)
+    );
+}
+
+#[tokio::test]
 async fn renewal_locks_ancestors_before_descendants() {
     let Some(store) = connect().await else { return };
     for include_middle in [true, false] {
