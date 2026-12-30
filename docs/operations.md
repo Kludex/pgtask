@@ -48,6 +48,9 @@ zero for oldest-first rescue on every claim. Priority ordering fills the other s
 
 Terminal history and idempotency reservations have separate per-queue retention windows. Keep idempotency retention at least as long as producers may retry a logical request. Cleanup uses bounded transactions. Run it repeatedly until it reports zero when reclaiming a backlog. Check autovacuum progress after a large cleanup. Do not use an unbounded `DELETE` against the task table.
 
+An expired child stays available for [replay](durable-execution.md) while its parent is pending, running, or waiting.
+A long wait can therefore keep child history past the child queue's retention window.
+
 Every worker also runs retention unless `retention_enabled` is off. Each `retention_interval` (60 s by default), for each
 of its queues, it deletes terminal tasks and then idempotency keys in batches of `retention_batch_size` (100 by default)
 until a batch comes back short, up to 16 batches per kind per tick. Replicas split the work with `SKIP LOCKED`. On the

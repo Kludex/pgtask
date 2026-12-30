@@ -931,6 +931,51 @@ async fn retention_keeps_a_completed_child_until_its_parent_finishes() {
 }
 
 #[tokio::test]
+async fn retention_does_not_lock_the_parent_of_a_non_leaf() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let store = Store::connect(&database_url).await.unwrap();
+    store.migrate().await.unwrap();
+
+    let suffix = Uuid::new_v4();
+    let mut long = EnqueueRequest::new(TaskName::new("long").unwrap(), json!({}));
+    long.queue_name = QueueName::new(format!("long-{suffix}")).unwrap();
+    let mut short = EnqueueRequest::new(TaskName::new("short").unwrap(), json!({}));
+    short.queue_name = QueueName::new(format!("short-{suffix}")).unwrap();
+    let mut queue = QueueConfig::new(short.queue_name.clone());
+    queue.terminal_retention = Duration::ZERO;
+    store.put_queue(&queue).await.unwrap();
+
+    store.enqueue(&long).await.unwrap();
+    let root = claim_one(&store, &long.queue_name, &long.task_name).await;
+    spawn_child(&store, &root, "child", &short).await;
+    let child = claim_one(&store, &short.queue_name, &short.task_name).await;
+    spawn_child(&store, &child, "grandchild", &long).await;
+    assert!(store.cancel(root.id).await.unwrap());
+
+    // The retained grandchild rules out deleting the child. Keep the sweep open
+    // to check that it has not taken a lock that delays a retry on another queue.
+    let mut sweep = store.pool().begin().await.unwrap();
+    let deleted: i64 = sqlx::query_scalar("SELECT pgtask.delete_expired_terminal($1, 1)")
+        .bind(short.queue_name.as_str())
+        .fetch_one(&mut *sweep)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 0);
+    let retry = sqlx::query_scalar::<_, bool>("SELECT pgtask.admin_retry_task($1, 'ops')")
+        .bind(root.id.as_uuid())
+        .fetch_one(store.pool());
+    assert!(
+        timeout(Duration::from_secs(5), retry)
+            .await
+            .expect("cleanup blocked the retry")
+            .unwrap()
+    );
+    sweep.commit().await.unwrap();
+}
+
+#[tokio::test]
 async fn terminal_parent_cancels_descendants_and_retention_deletes_leaves_first() {
     let Some(database_url) = database_url() else {
         return;

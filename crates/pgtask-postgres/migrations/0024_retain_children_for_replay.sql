@@ -14,17 +14,25 @@ AS $$
                 FROM pgtask.queues
                 WHERE queues.name = p_queue_name
             )
-            AND NOT EXISTS (
-                SELECT 1 FROM pgtask.tasks AS children WHERE children.parent_task_id = tasks.id
-            )
-            -- Spawn replay checks the child's ownership even after the parent saves its result.
-            -- Skip parents being retried and keep terminal parents stable until deletion commits.
-            AND (tasks.parent_task_id IS NULL OR EXISTS (
-                SELECT 1 FROM pgtask.tasks AS parent
-                WHERE parent.id = tasks.parent_task_id
-                    AND parent.state IN ('succeeded', 'failed', 'cancelled')
-                FOR SHARE SKIP LOCKED
-            ))
+            -- Check for children before locking a parent. Separate WHERE clauses
+            -- can lock parents even for non-leaves. The order matches tasks_parent_idx.
+            AND CASE
+                WHEN (
+                    SELECT true FROM pgtask.tasks AS children
+                    WHERE children.parent_task_id = tasks.id
+                    ORDER BY children.id
+                    LIMIT 1
+                ) THEN false
+                WHEN tasks.parent_task_id IS NULL THEN true
+                -- Spawn replay needs the child row to verify ownership. Skip a parent
+                -- being retried and keep its terminal state stable through deletion.
+                ELSE EXISTS (
+                    SELECT 1 FROM pgtask.tasks AS parent
+                    WHERE parent.id = tasks.parent_task_id
+                        AND parent.state IN ('succeeded', 'failed', 'cancelled')
+                    FOR SHARE SKIP LOCKED
+                )
+            END
         ORDER BY tasks.completed_at, tasks.id
         FOR UPDATE OF tasks SKIP LOCKED
         LIMIT p_limit
