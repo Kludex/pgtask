@@ -381,6 +381,85 @@ async fn a_checkpoint_postgres_cannot_store_fails_the_task_without_repeating_the
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_that_times_out_behind_recovery_can_retry() {
+    let Some(database_url) = database_url() else {
+        return;
+    };
+    let admin = Store::connect(&database_url).await.unwrap();
+    admin.migrate().await.unwrap();
+    let options = PgConnectOptions::from_str(&database_url)
+        .unwrap()
+        .options([("lock_timeout", "100ms")]);
+    let worker_store = Store::from_pool(PgPool::connect_with(options).await.unwrap());
+
+    let name = "checkpoint-timeout";
+    let step_runs = Arc::new(AtomicUsize::new(0));
+    let runs = HashMap::from([(name, Arc::clone(&step_runs))]);
+    let mut registry = HandlerRegistry::new();
+    registry.register_durable(
+        TaskName::new(name).unwrap(),
+        HandlerVersion::default(),
+        RetryPolicy::Fixed {
+            delay: Duration::from_millis(10),
+        },
+        move |task, context| {
+            let admin = admin.clone();
+            let step_runs = Arc::clone(&step_runs);
+            async move {
+                let step = StepName::new("fetch").unwrap();
+                let fetch = context.step(&step, 0, || async move {
+                    step_runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!(task.attempt))
+                });
+                if task.attempt > 1 {
+                    return fetch.await;
+                }
+
+                // Leave recovery uncommitted. The worker still sees its lease,
+                // but cannot lock the attempt to save the first value.
+                let mut recovery = admin.pool().begin().await.unwrap();
+                sqlx::query("SELECT * FROM pgtask.renew_leases(ARRAY[$1::uuid], ARRAY[1], ARRAY[$2::uuid], 1)")
+                    .bind(task.id.as_uuid())
+                    .bind(task.lease_token.unwrap().as_uuid())
+                    .fetch_one(&mut *recovery)
+                    .await
+                    .unwrap();
+                sqlx::query("SELECT pg_sleep_until(lease_expires_at) FROM pgtask.get_task($1)")
+                    .bind(task.id.as_uuid())
+                    .execute(&mut *recovery)
+                    .await
+                    .unwrap();
+                let recovered: i64 = sqlx::query_scalar("SELECT pgtask.recover_expired($1, 1)")
+                    .bind(task.queue_name.as_str())
+                    .fetch_one(&mut *recovery)
+                    .await
+                    .unwrap();
+                assert_eq!(recovered, 1);
+                let result = fetch.await;
+                recovery.rollback().await.unwrap();
+                result
+            }
+        },
+    );
+    let scenario = Scenario {
+        queue_name: QueueName::new(format!("outcomes-{}", Uuid::new_v4().simple())).unwrap(),
+        registry,
+        runs,
+    };
+    let finished = scenario.run(&worker_store).await;
+    let (task, runs) = &finished[name];
+    assert_eq!((*runs, task.state), (2, TaskState::Succeeded));
+    assert_eq!(task.result, Some(json!(2)));
+    let error: Value = sqlx::query_scalar("SELECT error FROM pgtask.attempt_view WHERE task_id = $1 AND attempt = 1")
+        .bind(task.id.as_uuid())
+        .fetch_one(worker_store.pool())
+        .await
+        .unwrap();
+    assert_eq!(error["type"], "checkpoint_write_error");
+    assert_eq!(error["retryable"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_child_postgres_rejects_fails_its_parent_without_running_it_again() {
     let Some(database_url) = database_url() else {
         return;
