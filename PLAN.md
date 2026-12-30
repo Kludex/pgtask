@@ -114,9 +114,11 @@ Normal enqueueing uses the Rust-backed client. Transactional enqueueing accepts 
 
 Python handlers can opt into `step_on` for a short database operation on their own Psycopg connection. The SDK
 uses a savepoint and rolls back the operation if it loses the checkpoint race or the lease. The caller commits
-the application write and checkpoint together. The checkpoint locks the running attempt until commit. Every
-transition that ends a lease updates that attempt, while lease renewal only updates the task. Ordinary steps
-keep the Rust store's transaction boundaries.
+the application write and checkpoint together. Ordinary steps keep the Rust store's transaction boundaries.
+
+Both checkpoint functions lock the running attempt until the transaction ends. Lease renewal can proceed.
+Lease recovery skips a busy attempt or a subtree it would need to cancel, leaving room in the batch for
+other work. The replacement worker commits its claim and reads checkpoints with a fresh snapshot.
 
 Task names are stable protocol identifiers. Long-lived workflows include an explicit handler version. A worker only claims task names and versions it registered.
 

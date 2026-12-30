@@ -92,8 +92,26 @@ Workers check for the function on first use. On an older database they keep usin
 `spawn_task`, `wait_for_signal`, and
 `wait_for_result` all require the task ID, the attempt number, **and** the lease token.
 
-They apply only while that exact lease still owns the task. A stalled worker that wakes after its lease expired matches
-zero rows and cannot overwrite the worker that took over.
+They apply only while that exact lease still owns the task. Expiry makes a task eligible for recovery.
+Once recovery revokes the lease, the old worker cannot overwrite the worker that took over.
+
+From migration `0023`, both checkpoint functions lock the running attempt until commit or rollback.
+Lease renewal can continue. `recover_expired` skips a locked attempt and can use the batch slot for
+another task. If recovery would cancel unfinished children, it also skips the parent while a child
+is saving a checkpoint. A parent with retries left can still retry.
+
+Commit the replacement worker's claim before reading checkpoints. With a fresh snapshot, its first read
+sees any checkpoint the previous attempt committed. After a rollback it can save its own value. An older
+snapshot can still report a miss. During an upgrade, writes made under the old function definitions
+retain their previous behavior.
+
+If recovery commits first, both checkpoint functions return no row at `READ COMMITTED`. At `REPEATABLE READ`
+or `SERIALIZABLE`, an older snapshot can instead produce SQLSTATE `40001`. Retry the whole transaction
+with a fresh snapshot and stop if the lease is lost.
+
+Keep checkpoint transactions short and commit before starting another durable operation. Direct cancellation,
+child-result timeouts and a second write to the same step and occurrence can wait for the first writer.
+If PostgreSQL reports a deadlock (`40P01`), roll back and retry the whole database transaction.
 
 ## Transactional checkpoints
 
@@ -113,10 +131,7 @@ call `try_commit_checkpoint`. The result tells the caller what to do even when t
 The conflict result assumes `READ COMMITTED` isolation. At `REPEATABLE READ` or `SERIALIZABLE`, a concurrent
 winner can cause SQLSTATE `40001`. Retry the whole transaction with a fresh snapshot.
 
-The function locks the running attempt through commit. This lets the worker
-renew leases while the transaction is open. End the transaction promptly because cancellation, lease recovery
-and other transitions that end the attempt can wait on that lock. A successful insert queues a notification on
-the checkpoint shard in that transaction.
+A successful insert queues a notification on the checkpoint shard in that transaction.
 
 ## Checkpoint notifications
 
