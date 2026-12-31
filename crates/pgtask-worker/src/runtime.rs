@@ -1339,27 +1339,32 @@ async fn delete_expired_rows(store: Store, config: &WorkerConfig, shutdown: Canc
             () = shutdown.cancelled() => return,
             _ = interval.tick() => {}
         }
-        for queue_name in &config.queues {
-            let drained = drain_retention(&shutdown, "expired terminal tasks", limit, || {
-                store.delete_expired_terminal(queue_name, limit)
-            })
-            .await
-                && drain_retention(&shutdown, "expired idempotency keys", limit, || {
-                    store.delete_expired_idempotency_keys(queue_name, limit)
-                })
-                .await;
-            if !drained {
-                return;
-            }
-        }
-        if !drain_retention(&shutdown, "expired worker rows", limit, || {
-            store.delete_expired_workers(config.expired_worker_retention, limit)
-        })
-        .await
-        {
+        if !drain_expired_rows(&store, config, limit, &shutdown).await {
             return;
         }
     }
+}
+
+/// One retention tick. Returns false when shutdown interrupted it; whichever drain was interrupted,
+/// the rest are skipped.
+async fn drain_expired_rows(store: &Store, config: &WorkerConfig, limit: u16, shutdown: &CancellationToken) -> bool {
+    let mut drained = true;
+    for queue_name in &config.queues {
+        drained = drained
+            && drain_retention(shutdown, "expired terminal tasks", limit, || {
+                store.delete_expired_terminal(queue_name, limit)
+            })
+            .await
+            && drain_retention(shutdown, "expired idempotency keys", limit, || {
+                store.delete_expired_idempotency_keys(queue_name, limit)
+            })
+            .await;
+    }
+    drained
+        && drain_retention(shutdown, "expired worker rows", limit, || {
+            store.delete_expired_workers(config.expired_worker_retention, limit)
+        })
+        .await
 }
 
 /// Returns false when shutdown interrupted the drain.
