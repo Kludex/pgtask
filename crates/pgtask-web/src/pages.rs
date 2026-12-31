@@ -4,8 +4,8 @@ use html_escape::{encode_double_quoted_attribute, encode_text};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339, macros::format_description};
 
 use crate::model::{
-    ConcurrencyLimitSummary, Dashboard, QueueSummary, ScheduleDetail, ScheduleSummary, TaskDetail, TaskSummary,
-    WorkerDetail, WorkerSummary,
+    CHECKPOINT_PREVIEW_CHARS, Checkpoint, ConcurrencyLimitSummary, Dashboard, QueueSummary, ScheduleDetail,
+    ScheduleSummary, TaskDetail, TaskSummary, WorkerDetail, WorkerSummary,
 };
 
 const STYLE: &str = "body{font:15px system-ui;max-width:1200px;margin:0 auto;padding:24px;color:#17202a}\
@@ -261,10 +261,10 @@ pub fn task(task: &TaskDetail, administrator: bool) -> String {
     for checkpoint in &task.checkpoints {
         write!(
             checkpoint_rows,
-            "<tr><td>{}</td><td>{}</td><td><pre>{}</pre></td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             encode_text(&checkpoint.step_name),
             checkpoint.occurrence,
-            encode_text(&checkpoint.value),
+            checkpoint_value(checkpoint),
             time(checkpoint.created_at),
         )
         .unwrap();
@@ -451,4 +451,22 @@ pub fn error(status: u16, message: &str) -> String {
         "pgtask error",
         &format!("<h1>{status}</h1><p>{}</p>", encode_text(message)),
     )
+}
+
+fn checkpoint_value(checkpoint: &Checkpoint) -> String {
+    let Some(value) = checkpoint.value.as_deref() else {
+        return format!(
+            "<span class=\"muted\">Value omitted ({} bytes stored)</span>",
+            checkpoint.stored_bytes,
+        );
+    };
+    if let Some((end, _)) = value.char_indices().nth(CHECKPOINT_PREVIEW_CHARS) {
+        format!(
+            "<pre>{}…</pre><p class=\"muted\">Truncated preview (first {CHECKPOINT_PREVIEW_CHARS} characters; {} bytes stored)</p>",
+            encode_text(&value[..end]),
+            checkpoint.stored_bytes,
+        )
+    } else {
+        format!("<pre>{}</pre>", encode_text(value))
+    }
 }
